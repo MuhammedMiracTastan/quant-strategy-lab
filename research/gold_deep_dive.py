@@ -32,7 +32,7 @@ import pandas as pd
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from analytics.metrics import PerformanceMetrics, compute_metrics
+from analytics.metrics import PerformanceMetrics, compute_metrics, format_underwater_days
 from data.loader import dataframe_to_arrays, load_m1_parquet
 from engine.costs import InstrumentCostSpec, get_cost_spec
 from engine.simulator import (
@@ -47,6 +47,7 @@ from engine.simulator import (
     TRADE_DTYPE,
     _record_trade,
     _unrealized_net_return,
+    build_effective_ask_arrays,
     run_simulation,
 )
 from engine.timezone import DEFAULT_SERVER_TZ, ServerTimeArrays, utc_ns_to_server_components
@@ -75,6 +76,10 @@ def simulate_gold_experiment_core(
     high: np.ndarray,
     low: np.ndarray,
     close: np.ndarray,
+    ask_open: np.ndarray,
+    ask_high: np.ndarray,
+    ask_low: np.ndarray,
+    ask_close: np.ndarray,
     server_date_id: np.ndarray,
     server_weekday: np.ndarray,
     action_type: np.ndarray,
@@ -88,7 +93,6 @@ def simulate_gold_experiment_core(
     trail_offset_dist: np.ndarray,
     force_exit: np.ndarray,
     cancel_pending: np.ndarray,
-    spread_price: float,
     slippage_price: float,
     commission_rate: float,
     swap_long_daily: float,
@@ -97,15 +101,7 @@ def simulate_gold_experiment_core(
     be_lock_only: bool,
     stagnant_timeout_ns: np.int64,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-    """Experimental kernel mirroring ``engine.simulator.simulate_core``.
-
-    Adds two opt-in mechanics without touching the production engine:
-      - ``be_lock_only``: once profit hits ``trail_activation_dist``, locks SL
-        at ``raw_entry`` (breakeven) once without ratcheting higher/lower.
-      - ``stagnant_timeout_ns``: if > 0 and elapsed wall-clock time since entry
-        reaches this threshold while trailing is NOT active and unrealized
-        price move at bar open is <= 0, exits at ``open_[i]`` with ``EXIT_TIME``.
-    """
+    """Experimental Bid/Ask kernel mirroring ``engine.simulator.simulate_core``."""
     n = timestamps_ns.shape[0]
     if n == 0:
         return (
@@ -172,14 +168,16 @@ def simulate_gold_experiment_core(
             has_buy_stop = False
             has_sell_stop = False
 
-        # Forced time exit OR stagnant-trade timeout exit at bar open
+        # Forced time exit OR stagnant-trade timeout exit at executable side open
         should_time_exit = False
+        time_exit_px = 0.0
         if pos_dir != 0:
+            time_exit_px = open_[i] if pos_dir == 1 else ask_open[i]
             if force_exit[i] == 1:
                 should_time_exit = True
             elif stagnant_timeout_ns > 0 and not trail_active:
                 if (timestamps_ns[i] - pos_entry_time) >= stagnant_timeout_ns:
-                    if pos_dir * (open_[i] - raw_entry) <= 0.0:
+                    if pos_dir * (time_exit_px - raw_entry) <= 0.0:
                         should_time_exit = True
 
         if should_time_exit:
@@ -193,8 +191,7 @@ def simulate_gold_experiment_core(
                 pos_dir,
                 int(EXIT_TIME),
                 raw_entry,
-                open_[i],
-                spread_price,
+                time_exit_px,
                 slippage_price,
                 commission_rate,
                 swap_cost,
@@ -221,7 +218,7 @@ def simulate_gold_experiment_core(
                 pos_dir = 1
                 pos_entry_idx = i
                 pos_entry_time = timestamps_ns[i]
-                raw_entry = open_[i]
+                raw_entry = ask_open[i]
                 pos_sl = long_sl_price[i]
                 pos_tp = long_tp_price[i]
                 pos_trail_act = trail_activation_dist[i]
@@ -278,11 +275,11 @@ def simulate_gold_experiment_core(
                 pend_trail_off = trail_offset_dist[i]
 
         if pos_dir == 0 and (has_buy_stop or has_sell_stop):
-            buy_hit = has_buy_stop and high[i] >= pend_buy_price
+            buy_hit = has_buy_stop and ask_high[i] >= pend_buy_price
             sell_hit = has_sell_stop and low[i] <= pend_sell_price
             fill_side = 0
             if buy_hit and sell_hit:
-                d_buy = pend_buy_price - open_[i]
+                d_buy = pend_buy_price - ask_open[i]
                 if d_buy < 0.0:
                     d_buy = 0.0
                 d_sell = open_[i] - pend_sell_price
@@ -298,7 +295,7 @@ def simulate_gold_experiment_core(
                 pos_dir = 1
                 pos_entry_idx = i
                 pos_entry_time = timestamps_ns[i]
-                raw_entry = open_[i] if open_[i] > pend_buy_price else pend_buy_price
+                raw_entry = ask_open[i] if ask_open[i] > pend_buy_price else pend_buy_price
                 pos_sl = pend_buy_sl
                 pos_tp = pend_buy_tp
                 pos_trail_act = pend_trail_act
@@ -355,7 +352,7 @@ def simulate_gold_experiment_core(
             if exited:
                 net_ret = _record_trade(
                     trades, n_trades, pos_entry_idx, i, pos_entry_time, timestamps_ns[i],
-                    1, exit_reason, raw_entry, raw_exit, spread_price, slippage_price,
+                    1, exit_reason, raw_entry, raw_exit, slippage_price,
                     commission_rate, swap_cost, mae, mfe,
                 )
                 n_trades += 1
@@ -372,11 +369,11 @@ def simulate_gold_experiment_core(
                 daily_equity[day_idx] = realized_eq
             else:
                 unr_adv = _unrealized_net_return(
-                    low[i], 1, raw_entry, spread_price, slippage_price, commission_rate, swap_cost
+                    low[i], 1, raw_entry, slippage_price, commission_rate, swap_cost
                 )
                 eq_adv = max(0.0, realized_eq * (1.0 + unr_adv))
                 unr_fav = _unrealized_net_return(
-                    high[i], 1, raw_entry, spread_price, slippage_price, commission_rate, swap_cost
+                    high[i], 1, raw_entry, slippage_price, commission_rate, swap_cost
                 )
                 eq_fav = max(0.0, realized_eq * (1.0 + unr_fav))
                 if eq_fav > peak_eq:
@@ -386,7 +383,7 @@ def simulate_gold_experiment_core(
                     if dd > bar_max_dd:
                         bar_max_dd = dd
                 unr_close = _unrealized_net_return(
-                    close[i], 1, raw_entry, spread_price, slippage_price, commission_rate, swap_cost
+                    close[i], 1, raw_entry, slippage_price, commission_rate, swap_cost
                 )
                 daily_equity[day_idx] = max(0.0, realized_eq * (1.0 + unr_close))
 
@@ -404,8 +401,8 @@ def simulate_gold_experiment_core(
                             pos_sl = cand_sl
 
         elif pos_dir == -1:
-            adv_ret = (raw_entry - high[i]) / raw_entry
-            fav_ret = (raw_entry - low[i]) / raw_entry
+            adv_ret = (raw_entry - ask_high[i]) / raw_entry
+            fav_ret = (raw_entry - ask_low[i]) / raw_entry
             if adv_ret < mae:
                 mae = adv_ret
             if fav_ret > mfe:
@@ -415,19 +412,19 @@ def simulate_gold_experiment_core(
             exit_reason = 0
             raw_exit = 0.0
 
-            if not math.isnan(pos_sl) and high[i] >= pos_sl:
-                raw_exit = pos_sl if entered_via_stop else (open_[i] if open_[i] > pos_sl else pos_sl)
+            if not math.isnan(pos_sl) and ask_high[i] >= pos_sl:
+                raw_exit = pos_sl if entered_via_stop else (ask_open[i] if ask_open[i] > pos_sl else pos_sl)
                 exit_reason = int(EXIT_TRAILING_SL) if trail_active else int(EXIT_SL)
                 exited = True
-            elif not math.isnan(pos_tp) and low[i] <= pos_tp:
-                raw_exit = pos_tp if entered_via_stop else (open_[i] if open_[i] < pos_tp else pos_tp)
+            elif not math.isnan(pos_tp) and ask_low[i] <= pos_tp:
+                raw_exit = pos_tp if entered_via_stop else (ask_open[i] if ask_open[i] < pos_tp else pos_tp)
                 exit_reason = int(EXIT_TP)
                 exited = True
 
             if exited:
                 net_ret = _record_trade(
                     trades, n_trades, pos_entry_idx, i, pos_entry_time, timestamps_ns[i],
-                    -1, exit_reason, raw_entry, raw_exit, spread_price, slippage_price,
+                    -1, exit_reason, raw_entry, raw_exit, slippage_price,
                     commission_rate, swap_cost, mae, mfe,
                 )
                 n_trades += 1
@@ -444,11 +441,11 @@ def simulate_gold_experiment_core(
                 daily_equity[day_idx] = realized_eq
             else:
                 unr_adv = _unrealized_net_return(
-                    high[i], -1, raw_entry, spread_price, slippage_price, commission_rate, swap_cost
+                    ask_high[i], -1, raw_entry, slippage_price, commission_rate, swap_cost
                 )
                 eq_adv = max(0.0, realized_eq * (1.0 + unr_adv))
                 unr_fav = _unrealized_net_return(
-                    low[i], -1, raw_entry, spread_price, slippage_price, commission_rate, swap_cost
+                    ask_low[i], -1, raw_entry, slippage_price, commission_rate, swap_cost
                 )
                 eq_fav = max(0.0, realized_eq * (1.0 + unr_fav))
                 if eq_fav > peak_eq:
@@ -458,12 +455,12 @@ def simulate_gold_experiment_core(
                     if dd > bar_max_dd:
                         bar_max_dd = dd
                 unr_close = _unrealized_net_return(
-                    close[i], -1, raw_entry, spread_price, slippage_price, commission_rate, swap_cost
+                    ask_close[i], -1, raw_entry, slippage_price, commission_rate, swap_cost
                 )
                 daily_equity[day_idx] = max(0.0, realized_eq * (1.0 + unr_close))
 
-                if low[i] < pos_trough:
-                    pos_trough = low[i]
+                if ask_low[i] < pos_trough:
+                    pos_trough = ask_low[i]
                 if not math.isnan(pos_trail_act) and pos_trail_act > 0.0:
                     if (raw_entry - pos_trough) >= pos_trail_act:
                         trail_active = True
@@ -479,9 +476,10 @@ def simulate_gold_experiment_core(
 
     if pos_dir != 0:
         last_i = n - 1
+        final_exit = close[last_i] if pos_dir == 1 else ask_close[last_i]
         net_ret = _record_trade(
             trades, n_trades, pos_entry_idx, last_i, pos_entry_time, timestamps_ns[last_i],
-            pos_dir, int(EXIT_EOD), raw_entry, close[last_i], spread_price, slippage_price,
+            pos_dir, int(EXIT_EOD), raw_entry, final_exit, slippage_price,
             commission_rate, swap_cost, mae, mfe,
         )
         n_trades += 1
@@ -510,8 +508,12 @@ def run_experiment_simulation(
     if not be_lock_only and stagnant_timeout_hours <= 0.0:
         return run_simulation(arrays, server_time, signals, cost_spec, cost_multiplier=cost_multiplier)
 
-    spread_price, slippage_price, comm_rate, swap_l, swap_s, swap_3x = (
+    base_spread_price = float(cost_spec.spread_pts * cost_spec.point_size)
+    _, slippage_price, comm_rate, swap_l, swap_s, swap_3x = (
         cost_spec.to_kernel_params(multiplier=cost_multiplier)
+    )
+    ask_o, ask_h, ask_l, ask_c = build_effective_ask_arrays(
+        arrays, base_spread_price, cost_multiplier=cost_multiplier
     )
     timeout_ns = np.int64(round(stagnant_timeout_hours * 3_600_000_000_000.0))
 
@@ -521,6 +523,10 @@ def run_experiment_simulation(
         arrays["high"],
         arrays["low"],
         arrays["close"],
+        ask_o,
+        ask_h,
+        ask_l,
+        ask_c,
         server_time.server_date_id,
         server_time.weekday,
         signals.action_type,
@@ -534,7 +540,6 @@ def run_experiment_simulation(
         signals.trail_offset_dist,
         signals.force_exit,
         signals.cancel_pending,
-        spread_price,
         slippage_price,
         comm_rate,
         swap_l,
@@ -952,18 +957,22 @@ def _avg_swap_bps(trades: np.ndarray) -> float:
 
 
 def _avg_cost_breakdown_bps(trades: np.ndarray, cost_spec: InstrumentCostSpec) -> dict[str, float]:
+    """Exact per-trade bps breakdown under Bid/Ask fill pricing.
+
+    ``gross_return`` is fill-based (spread already embedded in Bid/Ask prices).
+    Residual ``slippage = gross - net - commission - swap``.
+    """
     if len(trades) == 0:
-        return {"gross": 0.0, "spread_slip": 0.0, "commission": 0.0, "swap": 0.0, "net": 0.0}
+        return {"gross": 0.0, "slippage": 0.0, "commission": 0.0, "swap": 0.0, "net": 0.0}
     raw_e = trades["raw_entry_price"]
     gross_ret = trades["gross_return"]
     net_ret = trades["net_return"]
     comm_ret = trades["commission_cost"] / raw_e
     swap_ret = trades["swap_cost"] / raw_e
-    # Spread + slippage exact residual from gross - net - comm - swap
-    sp_sl_ret = gross_ret - net_ret - comm_ret - swap_ret
+    slip_ret = gross_ret - net_ret - comm_ret - swap_ret
     return {
         "gross": float(np.mean(gross_ret) * 10_000.0),
-        "spread_slip": float(np.mean(sp_sl_ret) * 10_000.0),
+        "slippage": float(np.mean(slip_ret) * 10_000.0),
         "commission": float(np.mean(comm_ret) * 10_000.0),
         "swap": float(np.mean(swap_ret) * 10_000.0),
         "net": float(np.mean(net_ret) * 10_000.0),
@@ -1232,29 +1241,29 @@ def _plot_ablation_is_oos(
     ax_bar.legend(fontsize=8, loc="best")
     ax_bar.grid(True, axis="y", alpha=0.28)
 
-    # Bottom row: IS vs OOS Hypothesis Sharpe and PF (1.0x Cost)
+    # Bottom row: 2016–2021 vs 2022–2026 Sub-Period* Hypothesis Sharpe and PF (1.0x Cost)
     hyps = list(dict.fromkeys(hyp_df["Hypothesis"].tolist()))
     x_hyp = np.arange(len(hyps))
-    is_sub = hyp_df[hyp_df["Split"] == "IS (2016-2021)"].set_index("Hypothesis").reindex(hyps)
-    oos_sub = hyp_df[hyp_df["Split"] == "OOS (2022-2026)"].set_index("Hypothesis").reindex(hyps)
+    sub1_df = hyp_df[hyp_df["Split"] == "2016-2021 Sub-Period"].set_index("Hypothesis").reindex(hyps)
+    sub2_df = hyp_df[hyp_df["Split"] == "2022-2026 Sub-Period*"].set_index("Hypothesis").reindex(hyps)
 
-    ax_is.bar(x_hyp - w / 2, is_sub["Sharpe"], width=w, label="IS (2016–2021)", color="#3182ce", alpha=0.88)
-    ax_is.bar(x_hyp + w / 2, oos_sub["Sharpe"], width=w, label="OOS (2022–2026)", color="#dd6b20", alpha=0.9)
+    ax_is.bar(x_hyp - w / 2, sub1_df["Sharpe"], width=w, label="2016–2021 Sub-Period", color="#3182ce", alpha=0.88)
+    ax_is.bar(x_hyp + w / 2, sub2_df["Sharpe"], width=w, label="2022–2026 Sub-Period*", color="#dd6b20", alpha=0.9)
     ax_is.axhline(0.0, color="black", linewidth=0.9)
     ax_is.set_xticks(x_hyp)
     ax_is.set_xticklabels(hyps, rotation=22, ha="right", fontsize=8)
     ax_is.set_ylabel("Sharpe Ratio (1.0x Cost)")
-    ax_is.set_title("Structural Hypotheses: IS vs OOS Sharpe (1.0x Cost)")
+    ax_is.set_title("Structural Hypotheses: Sub-Period Sharpe (1.0x Cost; *Not True OOS)")
     ax_is.legend(fontsize=8, loc="best")
     ax_is.grid(True, axis="y", alpha=0.28)
 
-    ax_oos.bar(x_hyp - w / 2, is_sub["PF"], width=w, label="IS (2016–2021)", color="#3182ce", alpha=0.88)
-    ax_oos.bar(x_hyp + w / 2, oos_sub["PF"], width=w, label="OOS (2022–2026)", color="#dd6b20", alpha=0.9)
+    ax_oos.bar(x_hyp - w / 2, sub1_df["PF"], width=w, label="2016–2021 Sub-Period", color="#3182ce", alpha=0.88)
+    ax_oos.bar(x_hyp + w / 2, sub2_df["PF"], width=w, label="2022–2026 Sub-Period*", color="#dd6b20", alpha=0.9)
     ax_oos.axhline(1.0, color="black", linewidth=0.9)
     ax_oos.set_xticks(x_hyp)
     ax_oos.set_xticklabels(hyps, rotation=22, ha="right", fontsize=8)
     ax_oos.set_ylabel("Profit Factor (1.0x Cost)")
-    ax_oos.set_title("Structural Hypotheses: IS vs OOS Profit Factor (1.0x Cost)")
+    ax_oos.set_title("Structural Hypotheses: Sub-Period PF (1.0x Cost; *Not True OOS)")
     ax_oos.legend(fontsize=8, loc="best")
     ax_oos.grid(True, axis="y", alpha=0.28)
 
@@ -1296,23 +1305,30 @@ def main() -> None:
         trail_offset_pct=_TRAIL_ACT_PCT,
     )
 
-    # Verify experimental kernel is bit-for-bit identical to production kernel
+    # Verify experimental Numba kernel matches production C++20/Numba kernel (atol=1e-12)
     sim_prod = run_simulation(arrays, server_time, base_sig, full_cost, cost_multiplier=1.0)
+    base_sp = float(full_cost.spread_pts * full_cost.point_size)
+    ao_chk, ah_chk, al_chk, ac_chk = build_effective_ask_arrays(arrays, base_sp, 1.0)
     sim_exp_chk = simulate_gold_experiment_core(
         arrays["timestamps_ns"], arrays["open"], arrays["high"], arrays["low"], arrays["close"],
+        ao_chk, ah_chk, al_chk, ac_chk,
         server_time.server_date_id, server_time.weekday, base_sig.action_type,
         base_sig.buy_stop_price, base_sig.sell_stop_price,
         base_sig.long_sl_price, base_sig.long_tp_price,
         base_sig.short_sl_price, base_sig.short_tp_price,
         base_sig.trail_activation_dist, base_sig.trail_offset_dist,
         base_sig.force_exit, base_sig.cancel_pending,
-        *full_cost.to_kernel_params(1.0),
+        *full_cost.to_kernel_params(1.0)[1:],
         False, np.int64(0),
     )
-    np.testing.assert_array_equal(sim_prod.trades, sim_exp_chk[0])
-    np.testing.assert_allclose(sim_prod.daily_equity.to_numpy(), sim_exp_chk[2], rtol=0.0, atol=1e-15)
-    assert math.isclose(sim_prod.bar_max_drawdown, sim_exp_chk[3], rel_tol=0.0, abs_tol=1e-15)
-    print("Equivalence check passed: simulate_gold_experiment_core == engine.simulator.simulate_core", flush=True)
+    assert sim_prod.trades.shape == sim_exp_chk[0].shape
+    for fld in ("entry_idx", "exit_idx", "entry_time_ns", "exit_time_ns", "direction", "exit_reason", "bars_held"):
+        np.testing.assert_array_equal(sim_prod.trades[fld], sim_exp_chk[0][fld])
+    for fld in ("raw_entry_price", "raw_exit_price", "entry_price", "exit_price", "commission_cost", "swap_cost", "gross_return", "net_return", "mae", "mfe"):
+        np.testing.assert_allclose(sim_prod.trades[fld], sim_exp_chk[0][fld], rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(sim_prod.daily_equity.to_numpy(), sim_exp_chk[2], rtol=0.0, atol=1e-12)
+    assert math.isclose(sim_prod.bar_max_drawdown, sim_exp_chk[3], rel_tol=0.0, abs_tol=1e-12)
+    print("Equivalence check passed (atol=1e-12): simulate_gold_experiment_core == engine.simulator.simulate_core", flush=True)
 
     # ------------------------------------------------------------------
     # SECTION 1: Baseline Diagnostics
@@ -1340,6 +1356,7 @@ def main() -> None:
                 "Avg_Swap_bps": _avg_swap_bps(sim.trades),
                 "Sharpe": m.sharpe,
                 "MaxDD%": m.max_drawdown * 100.0,
+                "Max_UW": format_underwater_days(m.max_underwater_days, m.max_underwater_unrecovered),
                 "Prof_Years": py_str,
                 "t_stat": m.t_stat,
                 "p_val": m.p_value,
@@ -1373,12 +1390,13 @@ def main() -> None:
         "XAUUSD", 0.01, 0.0, 0.0, 0.0, full_cost.swap_long_daily, full_cost.swap_short_daily, full_cost.swap_3x_weekday
     )
 
-    sim_zero = run_simulation(arrays, server_time, base_sig, cost_zero, 1.0)
+    arrays_no_spread = {k: v for k, v in arrays.items() if not k.startswith("ask_")}
+    sim_zero = run_simulation(arrays, server_time, base_sig, full_cost, 0.0)
     cost_scenarios = [
         ("Zero Cost", cost_zero, sim_zero),
         ("Spread+Slippage Only", cost_sp_sl, run_simulation(arrays, server_time, base_sig, cost_sp_sl, 1.0)),
         ("Spread+Slip+Comm (No Swap)", cost_sp_sl_comm, run_simulation(arrays, server_time, base_sig, cost_sp_sl_comm, 1.0)),
-        ("Swap Only", cost_swap, run_simulation(arrays, server_time, base_sig, cost_swap, 1.0)),
+        ("Swap Only", cost_swap, run_simulation(arrays_no_spread, server_time, base_sig, cost_swap, 1.0)),
         ("Full 1.0x Cost", full_cost, sim_all),
     ]
     cost_rows = []
@@ -1396,8 +1414,8 @@ def main() -> None:
                 "CAGR%": m.cagr * 100.0,
                 "Sharpe": m.sharpe,
                 "MaxDD%": m.max_drawdown * 100.0,
-                "Gross_bps": bd["gross"],
-                "Sp+Sl_bps": bd["spread_slip"],
+                "Fill_Gross_bps": bd["gross"],
+                "Slip_bps": bd["slippage"],
                 "Comm_bps": bd["commission"],
                 "Swap_bps": bd["swap"],
                 "Net_bps": bd["net"],
@@ -1485,9 +1503,9 @@ def main() -> None:
     ablation_df = pd.DataFrame(ab_rows)
 
     # ------------------------------------------------------------------
-    # SECTION 3: Hypothesis Experiments (Strict IS 2016-2021 / OOS 2022-2026)
+    # SECTION 3: Hypothesis Experiments (2016-2021 vs 2022-2026 Sub-Period*)
     # ------------------------------------------------------------------
-    print("Running Section 3: IS / OOS Hypothesis Experiments ...", flush=True)
+    print("Running Section 3: Sub-Period Hypothesis Experiments ...", flush=True)
     split_ns = int(pd.Timestamp(_OOS_SPLIT_UTC, tz="UTC").as_unit("ns").value)
     split_idx = int(np.searchsorted(arrays["timestamps_ns"], split_ns, side="left"))
 
@@ -1505,8 +1523,8 @@ def main() -> None:
     hyp_rows = []
     for h_name, sig, be_only, t_hours in hyp_specs:
         for split_label, s_i, e_i in [
-            ("IS (2016-2021)", 0, split_idx),
-            ("OOS (2022-2026)", split_idx, n_bars),
+            ("2016-2021 Sub-Period", 0, split_idx),
+            ("2022-2026 Sub-Period*", split_idx, n_bars),
         ]:
             arr_s, st_s, sig_s = slice_inputs(arrays, server_time, sig, s_i, e_i)
             sim_1x = run_experiment_simulation(
@@ -1532,6 +1550,7 @@ def main() -> None:
                     "Total_Ret%": m1.total_return * 100.0,
                     "Sharpe": m1.sharpe,
                     "MaxDD%": m1.max_drawdown * 100.0,
+                    "Max_UW": format_underwater_days(m1.max_underwater_days, m1.max_underwater_unrecovered),
                     "Avg_bps": m1.avg_trade_return * 10_000.0,
                     "Avg_Swap_bps": _avg_swap_bps(sim_1x.trades),
                     "t_stat": m1.t_stat,
@@ -1560,8 +1579,8 @@ def main() -> None:
 
     best_ab_1x = ablation_df[ablation_df["Cost"] == "1.0x"].sort_values("PF", ascending=False).iloc[0]
     best_ab_0x = ablation_df[ablation_df["Cost"] == "0.0x"].sort_values("PF", ascending=False).iloc[0]
-    is_best = hyp_df[hyp_df["Split"] == "IS (2016-2021)"].sort_values("Sharpe", ascending=False).iloc[0]
-    oos_best = hyp_df[hyp_df["Split"] == "OOS (2022-2026)"].sort_values("Sharpe", ascending=False).iloc[0]
+    sub1_best = hyp_df[hyp_df["Split"] == "2016-2021 Sub-Period"].sort_values("Sharpe", ascending=False).iloc[0]
+    sub2_best = hyp_df[hyp_df["Split"] == "2022-2026 Sub-Period*"].sort_values("Sharpe", ascending=False).iloc[0]
     base_bd = _avg_cost_breakdown_bps(sim_all.trades, full_cost)
 
     md_lines = [
@@ -1570,15 +1589,15 @@ def main() -> None:
         f"- **Dataset:** `data/parquet/XAUUSD_M1.parquet` (`{n_bars:,}` M1 bars, `{start_utc}` → `{end_utc}`)",
         f"- **Broker Server TZ:** `{DEFAULT_SERVER_TZ}` (EET/EEST, DST-aware)",
         f"- **Baseline Rules:** `175h` completed H1 channel (`shift(1)`), `0.5% SL / 1.0% TP`, `+0.5%` trailing activation",
-        f"- **Baseline Cost Model (`1.0x`):** Spread `{full_cost.spread_pts} pts` (`${full_cost.spread_pts * full_cost.point_size:.2f}`), Slippage `{full_cost.slippage_pts} pts`/side (`${full_cost.slippage_pts * full_cost.point_size:.2f}`), Commission `{full_cost.commission * 10_000:.2f} bps` round-trip, Swap Long `{full_cost.swap_long_daily * 10_000:.2f} bps/day` / Short `{full_cost.swap_short_daily * 10_000:.2f} bps/day` (`3x` Wed)",
-        f"- **Execution Rule:** Zero look-ahead, conservative intra-bar SL-before-TP. Experimental kernel equivalence vs `engine.simulator.simulate_core`: **PASSED (bit-for-bit)**.",
+        f"- **Baseline Cost Model (`1.0x`):** Real Dukascopy Bid/Ask spreads when `ask_*` columns are present (fallback `{full_cost.spread_pts} pts` / `${full_cost.spread_pts * full_cost.point_size:.2f}`), Slippage `{full_cost.slippage_pts} pts`/side (`${full_cost.slippage_pts * full_cost.point_size:.2f}`), Commission `{full_cost.commission * 10_000:.2f} bps` round-trip, Swap Long `{full_cost.swap_long_daily * 10_000:.2f} bps/day` / Short `{full_cost.swap_short_daily * 10_000:.2f} bps/day` (`3x` Wed)",
+        f"- **Execution Rule:** Zero look-ahead, conservative intra-bar SL-before-TP. Experimental kernel equivalence vs `engine.simulator.simulate_core`: **PASSED (`atol=1e-12` numerical parity)**.",
         "",
         "## Key Forensic Takeaways",
         "",
         f"- **Long vs Short asymmetry:** Combined baseline `{m_all.total_trades}` trades (`WR {m_all.win_rate * 100:.2f}%`, `PF {m_all.profit_factor:.2f}`, `Ret {m_all.total_return * 100:.2f}%`, `Sharpe {m_all.sharpe:.2f}`). Long-Only: `PF {m_long.profit_factor:.2f}` / `{m_long.total_return * 100:.2f}%`; Short-Only: `PF {m_short.profit_factor:.2f}` / `{m_short.total_return * 100:.2f}%`. Side-overlap note: {overlap_note}.",
-        f"- **Cost drag breakdown (baseline avg per trade):** Gross `{base_bd['gross']:.2f} bps` → Spread+Slip `-{base_bd['spread_slip']:.2f} bps`, Comm `-{base_bd['commission']:.2f} bps`, Swap `-{base_bd['swap']:.2f} bps` → Net `{base_bd['net']:.2f} bps`.",
+        f"- **Cost drag breakdown (baseline avg per trade):** Fill-based Gross (incl. spread) `{base_bd['gross']:.2f} bps` → Slip `-{base_bd['slippage']:.2f} bps`, Comm `-{base_bd['commission']:.2f} bps`, Swap `-{base_bd['swap']:.2f} bps` → Net `{base_bd['net']:.2f} bps`.",
         f"- **Ablation vs claimed `58% WR / PF 1.39 / 10-of-11`:** Best `1.0x` variant is `{best_ab_1x['Trigger']} / {best_ab_1x['Trailing']}` (`WR {best_ab_1x['WR%']:.2f}%`, `PF {best_ab_1x['PF']:.2f}`, `{best_ab_1x['Prof_Years']}` profitable years, `Sharpe {best_ab_1x['Sharpe']:.2f}`). Best `0.0x` variant is `{best_ab_0x['Trigger']} / {best_ab_0x['Trailing']}` (`WR {best_ab_0x['WR%']:.2f}%`, `PF {best_ab_0x['PF']:.2f}`, `{best_ab_0x['Prof_Years']}` profitable years).",
-        f"- **IS / OOS structural hypotheses:** Best IS (`2016–2021`) Sharpe is `{is_best['Hypothesis']}` (`Sharpe {is_best['Sharpe']:.2f}`, `PF {is_best['PF']:.2f}`); best OOS (`2022–2026`) Sharpe is `{oos_best['Hypothesis']}` (`Sharpe {oos_best['Sharpe']:.2f}`, `PF {oos_best['PF']:.2f}`).",
+        f"- **Sub-period structural hypotheses:** Best `2016–2021` Sharpe is `{sub1_best['Hypothesis']}` (`Sharpe {sub1_best['Sharpe']:.2f}`, `PF {sub1_best['PF']:.2f}`); best `2022–2026 Sub-Period*` Sharpe is `{sub2_best['Hypothesis']}` (`Sharpe {sub2_best['Sharpe']:.2f}`, `PF {sub2_best['PF']:.2f}`).",
         "",
         "## 1. Baseline Diagnostics (`175h H1`, `0.5% SL / 1.0% TP`)",
         "",
@@ -1594,7 +1613,7 @@ def main() -> None:
         "",
         "### 1.3 Cost Attribution (Exact Per-Trade bps Breakdown)",
         "",
-        "_Note: `Spread+Slippage Only` sets commission=0 and swap=0; the companion row `Spread+Slip+Comm (No Swap)` isolates the exact 0.70 bps round-trip commission so components sum exactly to `Full 1.0x Cost`._",
+        "_Note: Spread is embedded directly inside executable Bid/Ask fill prices (`Fill_Gross_bps`). `Fill_Gross_bps - Slip_bps - Comm_bps - Swap_bps = Net_bps` exactly without double-counting spread._",
         "",
         _df_to_md(cost_df, int_cols={"Trades"}),
         "",
@@ -1618,7 +1637,9 @@ def main() -> None:
         "",
         _df_to_md(ablation_df, int_cols={"Trades"}),
         "",
-        "## 3. Structural Hypothesis Experiments (Strict IS `2016–2021` vs. OOS `2022–2026`)",
+        "## 3. Structural Hypothesis Experiments (`2016–2021` vs. `2022–2026 Sub-Period*`)",
+        "",
+        "_*2022–2026 Sub-Period is NOT a true out-of-sample holdout; diagnostic choices were inspected across the full 2016–2026 sample._",
         "",
         "- **`H0_Baseline`:** `175h H1`, `0.5% SL / 1.0% TP / +0.5% trail`",
         "- **`H1_ATR_Scaled`:** Completed H1 `ATR(24)` exits: `SL = 1.5*ATR`, `TP = 3.0*ATR`, `trail_act = 1.5*ATR`, `trail_off = 1.5*ATR`",
@@ -1628,7 +1649,7 @@ def main() -> None:
         "",
         _df_to_md(hyp_df, int_cols={"Trades"}),
         "",
-        "![Ablation & IS/OOS Comparison](gold_ablation_is_oos.png)",
+        "![Ablation & Sub-Period Comparison](gold_ablation_is_oos.png)",
         "",
     ]
 

@@ -90,7 +90,7 @@ def run_cost_stress_test(
 
 @dataclass
 class MonteCarloResult:
-    """Results from trade-sequence bootstrap Monte Carlo simulation."""
+    """Results from trade- or daily-return Monte Carlo bootstrap simulation."""
 
     n_iterations: int
     n_trades: int
@@ -104,6 +104,8 @@ class MonteCarloResult:
     median_dd: float
     p95_worst_dd: float
     prob_loss: float
+    median_total_return: float = 0.0
+    block_size: int = 1
 
 
 def _max_dd_from_return_matrix(ret_matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -123,8 +125,23 @@ def run_monte_carlo_bootstrap(
     trade_returns: np.ndarray,
     n_iterations: int = 1000,
     seed: int = 42,
+    block_size: int = 1,
+    circular: bool = True,
 ) -> MonteCarloResult:
-    """Run order-permutation and bootstrap-with-replacement Monte Carlo tests."""
+    """Run order-permutation and IID/block bootstrap Monte Carlo tests.
+
+    Parameters
+    ----------
+    block_size : int, default 1
+        ``1`` performs standard IID resampling with replacement (preserving
+        backward-compatible draws for the same seed). ``> 1`` performs circular
+        (when ``circular=True``) or moving (when ``circular=False``) block
+        bootstrap to preserve serial dependence and loss clustering.
+    """
+    if int(block_size) < 1:
+        raise ValueError(f"block_size must be >= 1, got {block_size}.")
+    b_req = int(block_size)
+
     rets = np.asarray(trade_returns, dtype=np.float64)
     rets = rets[np.isfinite(rets)]
     n_tr = int(rets.size)
@@ -144,6 +161,8 @@ def run_monte_carlo_bootstrap(
             median_dd=0.0,
             p95_worst_dd=0.0,
             prob_loss=0.0,
+            median_total_return=0.0,
+            block_size=b_req,
         )
 
     obs_dd_arr, obs_ret_arr = _max_dd_from_return_matrix(rets.reshape(1, -1))
@@ -158,8 +177,25 @@ def run_monte_carlo_bootstrap(
         shuffle_mat[it] = rng.permutation(rets)
     shuffle_dds, _ = _max_dd_from_return_matrix(shuffle_mat)
 
-    # 2. Bootstrap with replacement (trade-sequence resampling)
-    idx = rng.integers(0, n_tr, size=(n_iterations, n_tr))
+    # 2. Resampling with replacement (IID when block_size == 1, block otherwise)
+    if b_req == 1:
+        idx = rng.integers(0, n_tr, size=(n_iterations, n_tr))
+    else:
+        b = min(b_req, n_tr)
+        n_blocks = int(np.ceil(n_tr / b))
+        offs = np.arange(b, dtype=np.int64)
+        if circular:
+            starts = rng.integers(0, n_tr, size=(n_iterations, n_blocks))
+            idx = ((starts[:, :, None] + offs[None, None, :]) % n_tr).reshape(
+                n_iterations, n_blocks * b
+            )[:, :n_tr]
+        else:
+            max_start = max(1, n_tr - b + 1)
+            starts = rng.integers(0, max_start, size=(n_iterations, n_blocks))
+            idx = (starts[:, :, None] + offs[None, None, :]).reshape(
+                n_iterations, n_blocks * b
+            )[:, :n_tr]
+
     boot_mat = rets[idx]
     boot_dds, boot_rets = _max_dd_from_return_matrix(boot_mat)
 
@@ -167,6 +203,7 @@ def run_monte_carlo_bootstrap(
     median_dd = float(np.median(boot_dds))
     p95_worst = float(np.percentile(boot_dds, 95.0))
     prob_loss = float((boot_rets < 0.0).mean())
+    median_ret = float(np.median(boot_rets))
 
     return MonteCarloResult(
         n_iterations=n_iterations,
@@ -181,4 +218,23 @@ def run_monte_carlo_bootstrap(
         median_dd=median_dd,
         p95_worst_dd=p95_worst,
         prob_loss=prob_loss,
+        median_total_return=median_ret,
+        block_size=b_req,
+    )
+
+
+def run_monte_carlo_block_bootstrap(
+    returns: np.ndarray,
+    block_size: int = 5,
+    n_iterations: int = 1000,
+    seed: int = 42,
+    circular: bool = True,
+) -> MonteCarloResult:
+    """Convenience wrapper for circular/moving block bootstrap Monte Carlo."""
+    return run_monte_carlo_bootstrap(
+        returns,
+        n_iterations=n_iterations,
+        seed=seed,
+        block_size=block_size,
+        circular=circular,
     )

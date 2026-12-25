@@ -20,13 +20,25 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from analytics.metrics import PerformanceMetrics, compute_drawdown_series, compute_metrics
+from analytics.metrics import (
+    PerformanceMetrics,
+    compute_drawdown_series,
+    compute_metrics,
+    format_underwater_days,
+)
+from analytics.multiple_testing import (
+    N_REPO_TOTAL,
+    bonferroni_adjust,
+    build_variant_inventory_df,
+    get_family_n,
+)
 from analytics.portfolio import PortfolioResult, build_risk_parity_portfolio
 from analytics.robustness import (
     DEFAULT_COST_MULTIPLIERS,
     DEFAULT_PARAM_GRIDS,
     MonteCarloResult,
     run_cost_stress_test,
+    run_monte_carlo_block_bootstrap,
     run_monte_carlo_bootstrap,
     run_parameter_scan,
 )
@@ -101,6 +113,8 @@ class StrategyReportBundle:
     cost_stress: pd.DataFrame
     sensitivity: pd.DataFrame
     monte_carlo: MonteCarloResult
+    monte_carlo_b5: MonteCarloResult
+    monte_carlo_b10: MonteCarloResult
 
 
 def _fmt_pct(val: float) -> str:
@@ -345,6 +359,10 @@ def _write_markdown_report(
     summary_rows = []
     for b in bundles:
         m = b.metrics
+        n_fam = get_family_n(b.spec.key)
+        p_bf = bonferroni_adjust(m.p_value, n_fam)
+        p_br = bonferroni_adjust(m.p_value, N_REPO_TOTAL)
+        uw_lbl = format_underwater_days(m.max_underwater_days, m.max_underwater_unrecovered)
         summary_rows.append(
             {
                 "strategy": b.spec.key,
@@ -359,13 +377,17 @@ def _write_markdown_report(
                 "calmar": f"{m.calmar:.2f}",
                 "realized_dd": _fmt_pct(m.realized_max_drawdown),
                 "bar_mtm_dd": _fmt_pct(m.bar_max_drawdown),
+                "max_underwater": uw_lbl,
                 "cvar_5": _fmt_pct(m.cvar_5),
                 "t_stat": f"{m.t_stat:.2f}",
-                "p_val": f"{m.p_value:.4f}",
+                "p_raw": f"{m.p_value:.4f}",
+                "p_bonf_fam": f"{p_bf:.4f} (N={n_fam})",
+                "p_bonf_repo": f"{p_br:.4f} (N={N_REPO_TOTAL})",
             }
         )
     if portfolio is not None:
         pm = portfolio.metrics
+        p_uw = format_underwater_days(pm.max_underwater_days, pm.max_underwater_unrecovered)
         summary_rows.append(
             {
                 "strategy": "PORTFOLIO (Risk-Parity)",
@@ -380,13 +402,25 @@ def _write_markdown_report(
                 "calmar": f"{pm.calmar:.2f}",
                 "realized_dd": _fmt_pct(pm.realized_max_drawdown),
                 "bar_mtm_dd": _fmt_pct(pm.bar_max_drawdown),
+                "max_underwater": p_uw,
                 "cvar_5": "-",
                 "t_stat": "-",
-                "p_val": "-",
+                "p_raw": "-",
+                "p_bonf_fam": "-",
+                "p_bonf_repo": "-",
             }
         )
 
     lines.append(_df_to_markdown(pd.DataFrame(summary_rows)))
+    lines.extend(
+        [
+            "",
+            "### Multiple-Testing Variant Inventory",
+            "",
+            _df_to_markdown(build_variant_inventory_df(), int_cols={"Structural", "Param_Grid", "N_Total"}),
+            "",
+        ]
+    )
     lines.extend(
         [
             "",
@@ -423,14 +457,38 @@ def _write_markdown_report(
             if (m.dd_recovered and m.max_dd_recovery_days is not None)
             else f">{m.max_dd_recovery_days}d (unrecovered)"
         )
+        uw_label = format_underwater_days(m.max_underwater_days, m.max_underwater_unrecovered)
+        mc_df = pd.DataFrame(
+            [
+                {
+                    "Method": lbl,
+                    "Block_Size": mr.block_size,
+                    "Observed_DD%": mr.observed_max_dd * 100.0,
+                    "Median_DD%": mr.median_dd * 100.0,
+                    "P95_DD%": mr.p95_worst_dd * 100.0,
+                    "CI95_High%": mr.ci95_high_dd * 100.0,
+                    "Median_Ret%": mr.median_total_return * 100.0,
+                    "Prob_Loss%": mr.prob_loss * 100.0,
+                }
+                for lbl, mr in (
+                    ("IID Bootstrap", mc),
+                    ("Circular Block (b=5)", b.monte_carlo_b5),
+                    ("Circular Block (b=10)", b.monte_carlo_b10),
+                )
+            ]
+        )
         lines.extend(
             [
                 f"## {b.spec.display_name}",
                 "",
                 f"- **Data Range (UTC):** `{b.start_utc}` → `{b.end_utc}` (`{b.bar_count:,}` M1 bars)",
-                f"- **Max DD / Recovery:** Realized `{_fmt_pct(m.realized_max_drawdown)}` | Bar MTM `{_fmt_pct(m.bar_max_drawdown)}` | Daily EOD `{_fmt_pct(m.daily_max_drawdown)}` / `{rec_label}`",
+                f"- **Max DD / Recovery:** Realized `{_fmt_pct(m.realized_max_drawdown)}` | Bar MTM `{_fmt_pct(m.bar_max_drawdown)}` | Daily EOD `{_fmt_pct(m.daily_max_drawdown)}` / `{rec_label}` | **Max Underwater:** `{uw_label}`",
                 f"- **MAE (Avg / Worst):** `{_fmt_pct(m.avg_mae)}` / `{_fmt_pct(m.worst_mae)}`",
-                f"- **Monte Carlo ({mc.n_iterations} iters, bootstrap):** Observed DD `{_fmt_pct(mc.observed_max_dd)}`, Median `{_fmt_pct(mc.median_dd)}`, 95% CI `[{_fmt_pct(mc.ci95_low_dd)}, {_fmt_pct(mc.ci95_high_dd)}]`, P95 worst `{_fmt_pct(mc.p95_worst_dd)}`",
+                f"- **Monte Carlo ({mc.n_iterations} iters, IID bootstrap):** Observed DD `{_fmt_pct(mc.observed_max_dd)}`, Median `{_fmt_pct(mc.median_dd)}`, 95% CI `[{_fmt_pct(mc.ci95_low_dd)}, {_fmt_pct(mc.ci95_high_dd)}]`, P95 worst `{_fmt_pct(mc.p95_worst_dd)}`",
+                "",
+                "### Monte Carlo Comparison (IID vs. Circular Block Bootstrap)",
+                "",
+                _df_to_markdown(mc_df, int_cols={"Block_Size"}),
                 "",
                 "### Yearly Performance",
                 "",
@@ -505,11 +563,10 @@ def run_pipeline(
             fixed_kwargs=fixed_kwargs,
         )
 
-        mc_res = run_monte_carlo_bootstrap(
-            sim.trades["net_return"] if len(sim.trades) > 0 else np.empty(0, dtype=np.float64),
-            n_iterations=mc_iterations,
-            seed=42,
-        )
+        tr_rets = sim.trades["net_return"] if len(sim.trades) > 0 else np.empty(0, dtype=np.float64)
+        mc_res = run_monte_carlo_bootstrap(tr_rets, n_iterations=mc_iterations, seed=42, block_size=1)
+        mc_b5 = run_monte_carlo_block_bootstrap(tr_rets, block_size=5, n_iterations=mc_iterations, seed=42)
+        mc_b10 = run_monte_carlo_block_bootstrap(tr_rets, block_size=10, n_iterations=mc_iterations, seed=42)
 
         bundle = StrategyReportBundle(
             spec=spec,
@@ -521,6 +578,8 @@ def run_pipeline(
             cost_stress=stress_df,
             sensitivity=sens_df,
             monte_carlo=mc_res,
+            monte_carlo_b5=mc_b5,
+            monte_carlo_b10=mc_b10,
         )
         bundles.append(bundle)
         _plot_sensitivity_heatmap(bundle, reports_dir / f"sensitivity_{spec.key}.png")

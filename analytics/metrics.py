@@ -35,6 +35,8 @@ class PerformanceMetrics:
     t_stat: float
     p_value: float
     yearly_table: pd.DataFrame = field(default_factory=pd.DataFrame)
+    max_underwater_days: int = 0
+    max_underwater_unrecovered: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -52,6 +54,8 @@ class PerformanceMetrics:
             "realized_max_drawdown": self.realized_max_drawdown,
             "max_dd_recovery_days": self.max_dd_recovery_days,
             "dd_recovered": self.dd_recovered,
+            "max_underwater_days": self.max_underwater_days,
+            "max_underwater_unrecovered": self.max_underwater_unrecovered,
             "cvar_5": self.cvar_5,
             "avg_trade_return": self.avg_trade_return,
             "avg_mae": self.avg_mae,
@@ -108,6 +112,53 @@ def _compute_max_dd_and_recovery(daily_equity: pd.Series) -> tuple[float, int | 
     # Never recovered within sample
     elapsed = int((idx[-1] - idx[dd_peak_pos]).days)
     return float(max_dd), elapsed, False
+
+
+def compute_max_underwater_duration(daily_equity: pd.Series) -> tuple[int, bool]:
+    """Compute longest calendar-day spell spent strictly below the running HWM.
+
+    Includes any ongoing unrecovered underwater tail at the end of the sample.
+    Returns ``(max_underwater_days, is_unrecovered)``.
+    """
+    if daily_equity.empty:
+        return 0, False
+
+    eq = daily_equity.to_numpy(dtype=np.float64)
+    idx = daily_equity.index
+    peak_val = eq[0]
+    peak_pos = 0
+    in_underwater = False
+    uw_start_pos = 0
+    max_uw_days = 0
+    max_uw_unrecovered = False
+
+    for i in range(eq.shape[0]):
+        if eq[i] >= peak_val:
+            if in_underwater:
+                dur = int((idx[i] - idx[uw_start_pos]).days)
+                if dur > max_uw_days:
+                    max_uw_days = dur
+                    max_uw_unrecovered = False
+                in_underwater = False
+            peak_val = eq[i]
+            peak_pos = i
+        else:
+            if not in_underwater:
+                in_underwater = True
+                uw_start_pos = peak_pos
+
+    if in_underwater:
+        dur = int((idx[-1] - idx[uw_start_pos]).days)
+        if dur > max_uw_days:
+            max_uw_days = dur
+            max_uw_unrecovered = True
+
+    return int(max_uw_days), bool(max_uw_unrecovered)
+
+
+def format_underwater_days(days: int, unrecovered: bool) -> str:
+    """Format max underwater duration for Markdown reporting."""
+    return f">{int(days)}d (unrec)" if unrecovered else f"{int(days)}d"
 
 
 def _build_yearly_table(
@@ -184,6 +235,8 @@ def compute_metrics(
         daily_max_dd = 0.0
         rec_days: int | None = 0
         recovered = True
+        max_uw_days = 0
+        max_uw_unrec = False
     else:
         daily_eq = (1.0 + daily_returns).cumprod()
         total_return = float(daily_eq.iloc[-1] - 1.0)
@@ -205,6 +258,7 @@ def compute_metrics(
         )
 
         daily_max_dd, rec_days, recovered = _compute_max_dd_and_recovery(daily_eq)
+        max_uw_days, max_uw_unrec = compute_max_underwater_duration(daily_eq)
 
     bar_dd = float(bar_max_drawdown) if bar_max_drawdown is not None else daily_max_dd
     max_dd = max(daily_max_dd, bar_dd)
@@ -278,6 +332,8 @@ def compute_metrics(
         realized_max_drawdown=realized_max_dd,
         max_dd_recovery_days=rec_days,
         dd_recovered=recovered,
+        max_underwater_days=max_uw_days,
+        max_underwater_unrecovered=max_uw_unrec,
         cvar_5=cvar_5,
         avg_trade_return=avg_ret,
         avg_mae=avg_mae,

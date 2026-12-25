@@ -1,69 +1,101 @@
 # Quant Strategy Lab — Forensic M1 Audit & Hybrid C++20 / Numba Backtest Engine
 
-A systematic M1 backtesting and forensic research laboratory testing three popular retail/social-media market anomalies across **11,292,415 real 1-minute bars (2016–2026)** from Dukascopy under strict zero-look-ahead, DST-aware broker time, and realistic execution-cost rules — powered by a **drop-in C++20 (`pybind11`) / Numba / Python** simulation engine verified to `atol=1e-12` bit-for-bit parity.
+A systematic M1 backtesting and forensic research laboratory testing three popular retail/social-media market anomalies across **11,292,415 real 1-minute Bid+Ask bars (2016–2026)** from Dukascopy under strict zero-look-ahead, DST-aware broker time, conservative Bid/Ask fills, and Bonferroni multiple-testing adjustment — powered by a **drop-in C++20 (`pybind11`) / Numba / Python** simulation engine checked to **`atol=1e-12` numerical parity**.
 
 ---
 
 ## Project Thesis & Integrity Rules
 
-Most published retail backtests fail live trading due to hidden look-ahead bias, optimistic intra-bar TP-before-SL fills, missing overnight swaps, or cost-free assumptions. Every experiment in this repository enforces:
+Most published retail backtests fail live trading due to hidden look-ahead bias, optimistic intra-bar TP-before-SL fills, single-sided Bid-only fills, missing overnight swaps, or multiple-testing selection bias. Every experiment in this repository enforces:
 
-- **Zero Look-Ahead Bias:** All HTF indicators (daily SMA, daily ATR(14), 175-hour channel, H1 ATR(24) regime filter, rolling risk-parity weights) strictly use completed prior bars (`shift(1)`), verified by automated future-perturbation invariance tests.
+- **Zero Look-Ahead Bias:** All HTF indicators (daily SMA, daily ATR(14), 175-hour channel, H1 ATR(24) regime filter, rolling risk-parity weights) strictly use completed prior bars (`shift(1)`), tested via automated future-perturbation invariance checks.
+- **Exact Side-Aware Bid/Ask Execution:** Indicators and signals remain on Bid candles, while order triggering, fills, trailing stops, and MTM valuations use the executable side (Long entry/Buy Stop on **Ask**, Long exit/trailing/MTM on **Bid**; Short entry/Sell Stop on **Bid**, Short exit/trailing/MTM on **Ask**). Crossed quotes are guarded via `Ask_m = Bid + m * max(Ask - Bid, 0)`. Spread is embedded in fill prices and never double-counted.
 - **Conservative Intra-Bar Execution:** Whenever SL and TP are both touched within the same M1 candle, **SL always triggers first**. Pending stop fills are gap-aware with immediate OCO cancellation.
 - **Timezone Hygiene:** Raw M1 Parquet datasets are stored in UTC nanoseconds (`int64`); session clocks convert dynamically via `Europe/Athens` (EET/EEST, DST-aware).
-- **Realistic Friction Model:** Instrument-specific spread, one-way entry/exit slippage, round-trip commission, and overnight swap with **3× Wednesday rollover**, stressed across `0.0x`, `1.0x`, `1.5x`, `2.0x`, and elevated breakout slippage scenarios.
+- **Friction & Multiple-Testing Audit:** One-way slippage, round-trip commission, and overnight swap with **3× Wednesday rollover** apply on top of real Dukascopy Bid/Ask spreads, reported alongside both within-family (`N_family`) and repo-wide (`N_repo=60`) Bonferroni-adjusted p-values.
 
 ---
 
-## Claims vs. Reality (2016–2026, `1.0x` Retail Costs)
+## Claims vs. Reality (2016–2026, Real Dukascopy Bid/Ask, `1.0x` Costs)
 
-| Strategy | Instrument (Bars) | Full-Sample Result (`1.0x` Cost) | Out-of-Sample (`2022–2026`) | Verdict |
+| Strategy | Instrument (Bars) | Full-Sample (`1.0x` Real Ask) | `2022–2026 Sub-Period*` | `p_raw` / `p_bonf_fam` / `p_bonf_repo` | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| **Turnaround Tuesday** (`DAX_NoSL`) | `DEUIDXEUR` (3.36M) | `237` tr · WR `64.14%` · PF **`1.83`** · `+133.91%` · Sh `0.96` · Bar DD `13.32%` · UW `283d` · `10/11` yrs | PF `2.05` · Sh `1.25` · `5/5` yrs | `0.0014` / **`0.0181`** (`N=13`) / `0.0835` (`N=60`) | **SURVIVES REAL ASK & FAMILY BONFERRONI** *(fails repo `N=60`; `2.0x`: PF `1.72`)* |
+| **Turnaround Tuesday** (`DAX_SL_2xATR14`) | `DEUIDXEUR` (3.36M) | `237` tr · WR `64.14%` · PF `1.68` · `+112.06%` · Cal `0.64` · Bar DD `10.84%` · UW `283d` · `10/11` yrs | PF `1.79` · Sh `1.05` · `5/5` yrs | `0.0054` / `0.0698` (`N=13`) / `0.3223` (`N=60`) | **TAIL-CAPPED · FAILS BONFERRONI** *(lower Bar MTM DD, `p_bonf_fam > 0.05`)* |
+| **Channel Breakout H1** *(Baseline)* | `XAUUSD` (3.87M) | `900` tr · WR `50.00%` · PF `1.08` · `+17.24%` · Sh `0.29` · Bar DD `26.33%` · UW `3520d` · `4/11` yrs | *`2016–21` weak; `1.5x`: PF `0.97`* | `0.3333` / `1.0000` (`N=42`) / `1.0000` (`N=60`) | **REFUTED** *(vs. `58% WR / PF 1.39` claim)* |
+| **Gold V1** *(M1-close, No TP)* | `XAUUSD` (3.87M) | `1,101` tr · WR `51.77%` · PF `1.16` · `+52.89%` · Sh `0.63` · DD `16.01%` · UW `1707d` · `9/11` yrs | PF `1.23` · Sh `0.94` *(2016–21: PF `1.09`)* | `0.0478` / `1.0000` (`N=42`) / `1.0000` (`N=60`) | **BORDERLINE / FAILS BONFERRONI** |
+| **Gold V3** *(V1 + Causal VolFilter)* | `XAUUSD` (3.87M) | `733` tr · WR `53.48%` · PF `1.23` · `+47.48%` · Sh `0.69` · DD `10.97%` · UW `1376d` · `8/11` yrs | PF `1.32` · Sh `1.01` *(2016–21: PF `1.14`)* | `0.0270` / `1.0000` (`N=42`) / `1.0000` (`N=60`) | **BORDERLINE / FAILS BONFERRONI** *(`2.0x`: PF `1.06`)* |
+| **Daily Range Breakout OCO** | `USDJPY` (4.07M) | `2,771` tr · WR `45.25%` · PF `1.10` · `+43.67%` · Sh `0.55` · Bar DD `11.06%` · UW `1327d` | *`0.0x`: PF `1.22` · `2.0x`: PF `0.98`* | `0.0626` / `0.3130` (`N=5`) / `1.0000` (`N=60`) | **REFUTED / INSIGNIFICANT** *(`p_raw > 0.05`)* |
+
+_\*`2022–2026 Sub-Period*` is **NOT a true out-of-sample holdout**: Gold (`M1_close`, `no_tp`, ATR filter) and DAX stop rules were selected after inspecting the full `2016–2026` sample._
+
+### Multiple-Testing Variant Inventory
+
+| Family | Structural | Non-Center Grid | `N_family` | Scope Notes |
 | --- | --- | --- | --- | --- |
-| **Turnaround Tuesday** (`DAX_NoSL`) | `DEUIDXEUR` (3.36M) | `237` trades · WR `64.14%` · PF **`1.85`** · `+136.35%` · Sharpe `0.97` · Bar DD `13.30%` · `10/11` yrs · `p=0.0012` | PF **`2.07`** · Sharpe **`1.26`** · `5/5` yrs (`p=0.0039`) | **VERIFIED** *(survives `2.0x`: PF `1.74`)* |
-| **Turnaround Tuesday** (`DAX_SL_2xATR14`) | `DEUIDXEUR` (3.36M) | `237` trades · WR `64.14%` · PF **`1.69`** · `+114.27%` · Calmar **`0.65`** · Bar DD **`10.82%`** · `10/11` yrs · `p=0.0048` | PF `1.81` · Sharpe `1.06` · `5/5` yrs (`p=0.0190`) | **VERIFIED (Tail-Capped)** |
-| **Channel Breakout H1** *(Original Baseline)* | `XAUUSD` (3.87M) | `903` trades · WR `50.50%` · PF `1.11` · `+25.88%` · Sharpe `0.41` · DD `21.43%` · `5/11` yrs · `p=0.1722` | PF `1.25` · Sharpe `0.94` *(IS was PF `0.99`)* | **REFUTED** *(vs. `58% WR / PF 1.39` claim)* |
-| **Gold V3** *(Recovered: M1-close, No TP, VolFilter)* | `XAUUSD` (3.87M) | `736` trades · WR `53.80%` · PF **`1.30`** · `+62.35%` · Sharpe **`0.85`** · DD **`9.22%`** · `8/11` yrs · `p=0.0069` | PF **`1.37`** · Sharpe **`1.17`** · DD **`6.70%`** (`p=0.0144`) | **RECOVERED & PASS** *(survives `2.0x`: PF `1.15`)* |
-| **Daily Range Breakout OCO** | `USDJPY` (4.07M) | `2,768` trades · WR `45.05%` · PF `1.07` · `+28.73%` · Sharpe `0.39` · Bar DD `13.49%` · `6/11` yrs · `p=0.1839` | *`0.0x`: PF `1.22` · `1.5x`: PF `1.00` · `2.0x`: PF `0.94`* | **REFUTED** *(cost-fragile; dropped)* |
+| `DAX` (`DEUIDXEUR`) | `5` | `8` | **`13`** | `NoSL`, `3%`, `4%`, `5%`, `2xATR14` + `sma_days ∈ {20..60}` excl. `40` |
+| `GOLD` (`XAUUSD`) | `20` | `22` | **`42`** | Baseline L/S/All (`3`) + ablation (`9`) + hypotheses (`4`) + `V2/V1_S/V3/V4` (`4`) + H1 scan (`6`) + `V1` `3×3` (`8`) + `V3` `3×3` (`8`) |
+| `USDJPY` (`USDJPY`) | `1` | `4` | **`5`** | `DRB_OCO_6h` + `range_hours ∈ {4,5,7,8}` excl. `6` |
+| **`ALL_REPO`** | **`26`** | **`34`** | **`60`** | Excludes cost-stress runs on fixed signals; `+7` portfolio overlays noted separately |
 
-> **Forensic DAX Finding (Exposure, Drift & Tail Risk):** Turnaround Tuesday is not a long swing strategy—by rule (`Mon 09:05 → Tue 22:55` Athens time) each trade lasts at most `~37.8h` (`~1.58d`), leaving the strategy invested in only `~13–17%` of trading days (`237` trades / `2,819` days). Its `PF 1.85` result is not passive index drift: it earns `41.53 bps` gross per trade and stayed positive in both the `2020` COVID shock (`+12.14%`) and the `2022` bear market (`+9.25%`). Costs consume only `~8.7%` of gross edge (`41.53 → 37.91 bps`), allowing it to survive `2.0x` friction at `PF 1.74`. The real trade-off is overnight gap and tail risk (`Worst Trade -5.19%`, `Worst MAE -5.73%`, `Worst Day MTM -5.59%`); fixed `3%–5%` stops whipsaw near reversal lows and worsen `MC P95 DD` (`18.98% → 22.98%–24.65%`), whereas only the volatility-adaptive `2× Daily ATR(14)` stop (`shift(1)`) improves both `Bar MTM DD` (`13.30% → 10.82%`) and `Calmar` (`0.60 → 0.65`).
+> **Forensic DAX Finding (Exposure, Drift & Tail Risk):** Turnaround Tuesday is a short-horizon mean-reversion rule (`Mon 09:05 → Tue 22:55` Athens time, max `~37.8h` per trade, `237` trades across `2,819` days) earning `41.53 bps` gross (`37.47 bps` net on real Ask) and remaining positive in both `2020` (`+11.93%`) and `2022` (`+9.03%`). It is the **only variant in the repo that survives within-family Bonferroni (`p_bonf_fam = 0.0181`)** and withstands `2.0x` friction at `PF 1.72`. Its main trade-off is overnight gap/tail risk (`Worst Trade -5.20%`, `Worst MAE -5.75%`, `Worst Day MTM -5.60%`). Fixed `3%–5%` stops whipsaw near reversal lows and worsen `MC P95 DD` (`19.04% → 23.13%–24.88%`); only `2× Daily ATR(14)` (`shift(1)`) lowers `Bar MTM DD` (`13.32% → 10.84%`) and raises `Calmar` (`0.60 → 0.64`), though at `p_bonf_fam = 0.0698`.
 >
-> **Forensic Gold Finding (Replication Gap & Plateau):** The gap between baseline `H1_close` (PF `1.11`) and the external `58% WR / PF 1.39 / 10-of-11` claim came from two structural differences: triggering on **`M1_close`** against the prior 175 completed H1 hours and **removing the fixed `1.0%` TP cap** (`M1_close / no_tp_trail_0.50%` achieves `10/11` profitable years at `1.0x`, and `PF 1.38 / Sharpe 1.31` at `0.0x`). The `3×3` plateau check (`9/9` profitable cells, PF `1.14–1.28`) was evaluated on the unfiltered base M1 core (`V1`); adding the causal H1 `ATR(24) > 30d median` regime filter (`Gold V3`) cuts drawdown by `~31%` (`13.45% → 9.22%`) and passes elevated slippage stress (`$0.15/side` PF `1.25`, `$0.25/side` PF `1.20`).
+> **Forensic Gold Finding (Replication Gap, Separate Plateaus & Bonferroni):** Switching from `H1_close` (PF `1.08`) to `M1_close` with fixed `1.0%` TP removed narrows the gap to the external claim (`0.0x`: PF `1.38`, `10/11` profitable years; `1.0x` real Ask: PF `1.16`, `9/11` yrs). Separate `3×3` plateau grids (`lookback ∈ {125,175,225}` × `sl/trail ∈ {0.40%,0.50%,0.60%}`, real Ask `1.0x`) show `9/9` cells with `PF > 1.05` on **both** `V1` (`PF 1.09–1.23`, `Sharpe 0.40–0.81`) and `V3` (`PF 1.08–1.24`, `Sharpe 0.26–0.70`, `Max UW 1,124d–2,055d`). However, under real Ask spreads and the `N=42` family multiple-testing count, **neither `V1` (`p_raw=0.0478`) nor `V3` (`p_raw=0.0270`) survives Bonferroni correction** (`p_bonf_fam = 1.0000`), and `2016–2021` performance alone is statistically insignificant (`V1 p=0.4257`, `V3 p=0.3337`).
 >
-> **Forensic USDJPY Finding (Cost Fragility):** At `0.0x` friction the strategy hits `PF 1.223`, reproducing the external `PF 1.22` claim almost verbatim. Under realistic `1.0x` costs, however, `1.84 bps` of friction consumes `~65%` of the thin `2.83 bps` gross edge (`PF 1.07`, `p=0.1839`, break-even `~1.54x`, `1,828d` DD recovery), while net profits cluster heavily in the `2020–2022` macro trend regime (`+11.00%`, `+3.25%`, `+16.83%`).
+> **Forensic USDJPY Finding (Spread Sensitivity & Regime Clustering):** At `0.0x` friction, `DRB_OCO_6h` hits `PF 1.223`, matching the external `PF 1.22` claim. Using real Dukascopy ECN Ask quotes (`4.0 pts` median vs. the conservative `8.0 pts` retail assumption) lifts returns from `+28.73%` to `+43.67%` (`PF 1.10`, `Sharpe 0.55`, `Max UW 1,327d`), yet the strategy still fails conventional significance (`p_raw = 0.0626`, `p_bonf_fam = 0.3130`), turns negative at `2.0x` friction (`PF 0.98`), and clusters heavily in the `2020–2022` macro trend regime.
 
 ---
 
-## Portfolio Construction (`DAX + Gold V3`)
+## Execution Audit Impact (`Before → Fixed-Spread Fix → Real Ask`)
 
-Dropping the cost-fragile `USDJPY` sleeve and pairing `DAX Turnaround Tuesday` with `Gold V3` yields near-zero structural correlation (**Full `-0.03`**, **IS `-0.07`**, **OOS `+0.02`**, **COVID 2020 `-0.14`**, **2022 Bear `+0.16`**).
+| Strategy / Portfolio (`Full 2016–2026`, `1.0x`) | Before (Bid-only, dbl-spread bug) | Stage 1 (Bid/Ask Fix, Fixed Spread) | Stage 2 (Real Dukascopy Ask) |
+| --- | --- | --- | --- |
+| `DAX_NoSL` (`DEUIDXEUR`) | PF `1.85` · `+136.35%` · Sh `0.97` | PF `1.85` · `+136.33%` · Sh `0.97` | PF `1.83` · `+133.91%` · Sh `0.96` |
+| `DAX_SL_2xATR14` (`DEUIDXEUR`) | PF `1.69` · `+114.27%` · Sh `0.86` | PF `1.69` · `+114.25%` · Sh `0.86` | PF `1.68` · `+112.06%` · Sh `0.85` |
+| `Gold Baseline H1` (`XAUUSD`) | PF `1.11` · `+25.88%` · Sh `0.41` | PF `1.11` · `+25.58%` · Sh `0.41` | PF `1.08` · `+17.24%` · Sh `0.29` |
+| `Gold V1` (`M1_close, NoTP`) | PF `1.22` · `+73.90%` · Sh `0.81` | PF `1.23` · `+79.89%` · Sh `0.85` | PF `1.16` · `+52.89%` · Sh `0.63` |
+| `Gold V3` (`V1 + VolFilter`) | PF `1.30` · `+62.35%` · Sh `0.85` | PF `1.31` · `+66.44%` · Sh `0.89` | PF `1.23` · `+47.48%` · Sh `0.69` |
+| `USDJPY DRB OCO` (`USDJPY`) | PF `1.07` · `+28.73%` · Sh `0.39` | PF `1.08` · `+31.66%` · Sh `0.43` | PF `1.10` · `+43.67%` · Sh `0.55` |
+| `Final_2Sleeve_RollingRP` (`1x`) | Ret `+96.55%` · Sh `1.34` · DD `5.36%` | Ret `+98.11%` · Sh `1.35` · DD `5.35%` | Ret `+84.05%` · Sh `1.24` · DD `5.41%` |
 
-| Portfolio (`1.0x` Cost, `2016–2026`) | Total Ret | CAGR | Sharpe | Sortino | Calmar | Realized DD | Bar MTM DD | Recovery | Prof. Years |
+**Real Ask Audit Findings** ([`reports/ask_spread_audit.md`](reports/ask_spread_audit.md)):
+- **Data integrity:** Across all `11,292,415` M1 bars, **`0` missing Ask bars**, **`0` missing Ask days**, and **`0` crossed quotes** (`ask < bid` checked across all 4 OHLC columns). Causal merge uses no `ffill`/`bfill`.
+- **Gold (`XAUUSD`) spread expansion:** Median close spread is **`33.8 pts` (`1.88 bps`)** vs. `$0.25` default (rollover `44.0 pts` / `2.46 bps`), widening in nominal dollars to **`58.0 pts` (2025)** and **`66.0 pts` (2026)** (`1.73 → 1.47 bps` as price rose) — the main driver behind Gold's real-Ask drop.
+- **DAX (`DEUIDXEUR`) rollover cost:** Median spread is **`21.8 pts` (`1.37 bps`)** vs. `15.0 pts` default, widening to **`74.1 pts` (`4.76 bps`)** during `23:45–01:15` Athens rollover (`2018–2026`).
+- **USD/JPY ECN vs. retail:** Dukascopy's ECN median spread is **`4.0 pts` (`0.35 bps`; excl. rollover `0.33 bps`)** — half of the `8.0 pts` retail assumption (rollover `14.0 pts`, widening to `30–33 pts` in `2025–2026`), which explains the `+12%` jump relative to Stage 1.
+
+---
+
+## Portfolio Construction (`DAX + Gold V3`, Real Ask `1.0x`)
+
+Pairing `DAX Turnaround Tuesday` with `Gold V3` yields negative-to-near-zero daily correlation (**Full `-0.08`**, **`2016–2021` `-0.14`**, **`2022–2026*` `-0.00`**, **COVID 2020 `-0.30`**, **2022 Bear `+0.15`**).
+
+| Portfolio (`1.0x` Real Ask, `2016–2026`) | Total Ret | CAGR | Sharpe | Sortino | Calmar | Bar MTM DD | Max UW | IID / Blk5 / Blk20 P95 DD | Prof. Years |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `Baseline_3Sleeve_RP_1x` *(DAX + Gold H1 + USDJPY)* | `62.67%` | `4.35%` | `1.13` | `2.01` | `0.99` | `4.12%` | `4.40%` | `469d` | `10/11` |
-| **`Final_2Sleeve_RollingRP` (`1x`, 20–80% 60d RP)** | **`96.55%`** | **`6.23%`** | **`1.34`** | **`2.41`** | **`1.16`** | **`4.92%`** | **`5.36%`** | **`32d`** | **`10/11`** |
-| `Final_2Sleeve_CappedSL_RP` (`1x`, `DAX_SL_2xATR14`) | `87.16%` | `5.76%` | `1.21` | `2.06` | `1.12` | `4.82%` | **`5.15%`** | `173d` | `9/11` |
-| `Final_2Sleeve_RollingRP_VT10` *(10% Vol Target)* | `382.77%` | `15.11%` | `1.38` | `2.50` | `1.30` | `9.81%` | `11.64%` | `165d` | `10/11` |
+| `Baseline_3Sleeve_RP_1x` *(DAX+Gold H1+JPY)* | `64.48%` | `4.45%` | `1.15` | `2.05` | `1.02` | `4.36%` | `461d` | `9.13%` / `8.29%` / `7.43%` | `10/11` |
+| **`Final_2Sleeve_RollingRP`** *(`1x`, 20–80% 60d RP)* | **`84.05%`** | **`5.60%`** | **`1.24`** | **`2.18`** | **`1.04`** | **`5.41%`** | **`374d`** | **`9.69%` / `9.67%` / `9.29%`** | **`10/11`** |
+| `Final_2Sleeve_CappedSL_RP` *(`1x`, `DAX_SL_2xATR14`)* | `75.31%` | `5.15%` | `1.11` | `1.84` | `1.01` | **`5.09%`** | `374d` | `11.57%` / `11.48%` / `9.84%` | `9/11` |
+| `Final_2Sleeve_RollingRP_VT10` *(10% Vol Target)* | `325.57%` | `13.82%` | `1.29` | `2.29` | `1.12` | `12.31%` | `426d` | `21.13%` / `20.79%` / `20.30%` | `10/11` |
 
-- **OOS (`2022–2026`) Highlight (`Final_2Sleeve_RollingRP`, `1x`):** `5/5` profitable years, `+49.19%`, **Sharpe `1.72`**, **Sortino `3.28`**, **Calmar `2.13`**, Bar MTM DD `3.88%`.
-- **Leverage & Prop-Firm Risk Note:** While `VT10` amplifies CAGR to `15.11%`, its leverage scaling pushes Worst Daily MTM loss to **`-11.64%`**. Natural **`1x`** (`Worst Day MTM -3.88%`) or `CappedSL` (`-3.83%`, `Bar MTM DD 5.15%`) is recommended for strict daily-loss accounts.
+- **Leverage & Prop-Firm Risk Note:** `VT10` lifts CAGR to `13.82%` but pushes Worst Daily MTM loss to **`-11.78%`**. Unlevered **`1x`** (`Worst Day MTM -3.93%`) or `CappedSL` (`-3.87%`, `Bar MTM DD 5.09%`) is far safer for strict daily-loss limits.
+- **Note on Gold V3 Sleeve Status:** Because `Gold V3` does not clear family Bonferroni (`p_bonf_fam = 1.0000`), live deployment should treat the `Gold V3` sleeve strictly as a low-correlation diversifier rather than a standalone statistically established alpha.
 
 ---
 
 ## Hybrid Engine Architecture & Benchmark
 
-The simulation kernel accepts **only flat contiguous NumPy arrays and cost scalars** (zero Pandas objects inside the loop), allowing `engine.simulator.run_simulation(..., backend="auto" | "cpp" | "numba" | "python")` to swap transparently between Python, Numba JIT, and a **zero-copy C++20 `pybind11` extension** (`engine._cpp_simulator`, GIL released, `MSVC 1944 /std:c++20 /O2 /LTCG /fp:precise`).
+The simulation kernel accepts **only flat contiguous NumPy arrays (Bid + Ask OHLC) and cost scalars**, allowing `engine.simulator.run_simulation(..., backend="auto" | "cpp" | "numba" | "python")` to swap transparently between Python, Numba JIT, and a **zero-copy C++20 `pybind11` extension** (`engine._cpp_simulator`, GIL released, `MSVC 1944 /std:c++20 /O2 /LTCG /fp:precise`).
 
-### Aggregate Performance (`11,292,415` Real M1 Bars)
+### Aggregate Performance (`11,292,415` Real Bid+Ask M1 Bars)
 
 | Engine | Time (`11.29M` Bars) | Throughput (`M bars/s`) | Speedup vs. Python | Cold Start (`DEUIDXEUR` 3.36M) |
 | --- | --- | --- | --- | --- |
-| `Pure Python` *(200k-bar slice extrap.)* | `30,697.3 ms` | `0.37` | `1.0×` | — |
-| `Numba JIT (Cold)` | `7,206.0 ms` | `1.57` | `4.3×` | `7,116.3 ms` |
-| `Numba JIT (Warm, 5-run median)` | `116.1 ms` | `97.25` | `264.4×` | — |
-| **`C++20 pybind11` (Warm, 5-run median)** | **`123.8 ms`** | **`91.24`** | **`248.0×`** | **`34.5 ms` (`206.4×` faster)** |
+| `Pure Python` *(200k-bar slice extrap.)* | `32,362.42 ms` | `0.35` | `1.00×` | — |
+| `Numba JIT (Cold)` | `8,185.42 ms` | `1.38` | `3.95×` | `8,101.2 ms` |
+| `Numba JIT (Warm, 5-run median)` | **`112.57 ms`** | **`100.32`** | **`287.50×`** | — |
+| **`C++20 pybind11` (Warm, 5-run median)** | `132.11 ms` | `85.47` | `244.96×` | **`34.5 ms` (`234.9×` faster)** |
 
-- **Systems Optimization Note:** Hoisting `std::vector` pointers to avoid MSVC alias reloads, flushing daily equity once per rollover (eliminating 11.29M redundant L1 writes), and replacing CRT `std::isnan` with branchless IEEE-754 `x != x` lifted C++20 throughput by **+64%** (`55.8 → 91.2 M bars/s`) — beating warm Numba on the order-heavy `USDJPY DRB OCO` dataset (`56.65 ms` vs. `57.87 ms`) while delivering **206× faster cold starts** for CLI/service execution.
-- **Verification:** `20 / 20` `pytest` tests passing (0 warnings), including synthetic order/cost/swap suites, zero-look-ahead perturbation tests, and **`atol=1e-12` bit-for-bit C++20 vs. Numba parity across all 11.29M real M1 bars**.
+- **Numerical Parity & Tests:** **`30 / 30` `pytest` tests passing**, covering exact side-aware Bid/Ask fills, OCO cancellation, SL-before-TP, causal `merge_bid_ask_day` (no `ffill`/`bfill`), `Max Underwater Duration` (including unrecovered tails), circular/moving `Block Bootstrap`, multiple-testing inventory counts, zero-look-ahead perturbation checks, and **`atol=1e-12` numerical parity between C++20 and Numba across all 11.29M real Bid+Ask M1 bars**.
 
 ---
 
@@ -89,13 +121,14 @@ python -m pip install -r requirements.txt
 $env:DISTUTILS_USE_SDK = "1"; $env:MSSdk = "1"
 python setup.py build_ext --inplace
 
-# 3. Download 2016–2026 M1 UTC Parquet data (resumable per year/month)
-python data/fetch_dukascopy.py --symbols XAUUSD USDJPY DEUIDXEUR --start 2016-01 --end 2026-11
+# 3. Download 2016–2026 M1 UTC Parquet data with real Bid + Ask candles (resumable per month)
+python data/fetch_dukascopy.py --symbols XAUUSD USDJPY DEUIDXEUR --start 2016-01 --end 2026-11 --include-ask
 
-# 4. Run full test suite (includes C++20 vs Numba 11.29M-bar bit-for-bit parity)
+# 4. Run full test suite (includes C++20 vs Numba 11.29M-bar atol=1e-12 parity)
 python -m pytest -v
 
-# 5. Reproduce research audits, portfolio report, and engine benchmark
+# 5. Reproduce Ask/spread audit, research reports, portfolio study, and engine benchmark
+python research/ask_spread_audit.py
 python run_research.py --strategies all
 python research/gold_deep_dive.py
 python research/gold_m1_validation.py
@@ -107,12 +140,12 @@ python benchmarks/bench_engines.py
 
 ```text
 cpp/            C++20 simulation kernel header & pybind11 bindings
-data/           Strict UTC Parquet loader & resumable Dukascopy M1 fetcher
+data/           Strict UTC Parquet loader & resumable Dukascopy Bid+Ask M1 fetcher
 engine/         DST timezone utils, cost model, backend dispatcher & compiled _cpp_simulator
 strategies/     Zero-look-ahead signal generators (Turnaround Tuesday, Channel Breakout, DRB OCO)
-analytics/      Performance metrics, cost stress, Monte Carlo bootstrap & risk-parity portfolio
-research/       Gold forensic audit, M1 validation, DAX tail-risk & final portfolio studies
+analytics/      Metrics (incl. Max Underwater), Block Bootstrap MC, multiple-testing inventory & portfolio
+research/       Ask/spread audit, Gold deep dive, M1 validation, DAX tail-risk & final portfolio studies
 benchmarks/     Pure Python vs Numba (Cold/Warm) vs C++20 benchmark runner
-tests/          Synthetic unit tests, look-ahead tests & 11.29M-bar C++20 parity tests
+tests/          Synthetic unit tests, Bid/Ask TDD suite, look-ahead & 11.29M-bar C++20 parity tests
 reports/        Generated Markdown reports & PNG charts
 ```
