@@ -105,6 +105,10 @@ def validate_m1_dataframe(
         if not np.isfinite(out[col].to_numpy()).all():
             raise ValueError(f"Column '{col}' contains NaN or infinite values.")
 
+    for col in OPTIONAL_ASK_COLUMNS:
+        if col in out.columns and not np.isfinite(out[col].to_numpy()).all():
+            raise ValueError(f"Column '{col}' contains NaN or infinite values.")
+
     if (out["volume"].to_numpy() < 0.0).any():
         raise ValueError("Column 'volume' contains negative values.")
 

@@ -19,24 +19,28 @@ from __future__ import annotations
 
 import argparse
 import calendar
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
+import json
 import os
 import random
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import requests
 
 # Allow running directly as `python data/fetch_dukascopy.py`
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from data.loader import save_m1_parquet
-from engine.costs import canonical_symbol
+from data.loader import OPTIONAL_ASK_COLUMNS, save_m1_parquet
+from engine.costs import canonical_symbol, get_cost_spec
 
 JETTA_BASE_URL = "https://jetta.dukascopy.com/v1/candles/minute"
 
@@ -57,6 +61,97 @@ DEFAULT_HEADERS: dict[str, str] = {
 }
 
 EMPTY_COLS = ["timestamp", "open", "high", "low", "close", "volume"]
+ASK_STAT_KEYS = (
+    "total_bars",
+    "missing_ask_bars",
+    "missing_ask_days",
+    "crossed_any_bars",
+    "crossed_open_bars",
+    "crossed_high_bars",
+    "crossed_low_bars",
+    "crossed_close_bars",
+)
+
+
+def _empty_ask_stats() -> dict[str, int]:
+    return {k: 0 for k in ASK_STAT_KEYS}
+
+
+def merge_bid_ask_day(
+    bid_df: pd.DataFrame,
+    ask_df: pd.DataFrame | None,
+    default_spread: float,
+) -> tuple[pd.DataFrame, dict[str, int]]:
+    """Merge one day of Bid and Ask M1 candles strictly causally (no ffill/bfill).
+
+    Missing Ask bars are filled with ``Bid + default_spread``. Crossed quotes
+    (``ask < bid`` on any OHLC column) are counted prior to filling and kept
+    unclamped in the returned DataFrame so raw data remains auditable; runtime
+    clamping is applied inside ``engine.simulator.build_effective_ask_arrays``.
+    """
+    stats = _empty_ask_stats()
+    stats["total_bars"] = int(len(bid_df))
+    if bid_df.empty:
+        return bid_df.copy(), stats
+
+    if ask_df is None or ask_df.empty:
+        merged = bid_df.copy()
+        stats["missing_ask_days"] = 1
+        for col in OPTIONAL_ASK_COLUMNS:
+            merged[col] = np.nan
+    else:
+        ask_cols = ask_df[["timestamp", "ask_open", "ask_high", "ask_low", "ask_close"]]
+        merged = bid_df.merge(ask_cols, on="timestamp", how="left")
+
+    missing_mask = (
+        merged["ask_open"].isna()
+        | merged["ask_high"].isna()
+        | merged["ask_low"].isna()
+        | merged["ask_close"].isna()
+    )
+    stats["missing_ask_bars"] = int(missing_mask.sum())
+
+    present = ~missing_mask
+    if bool(present.any()):
+        c_open = present & (merged["ask_open"] < merged["open"])
+        c_high = present & (merged["ask_high"] < merged["high"])
+        c_low = present & (merged["ask_low"] < merged["low"])
+        c_close = present & (merged["ask_close"] < merged["close"])
+        stats["crossed_open_bars"] = int(c_open.sum())
+        stats["crossed_high_bars"] = int(c_high.sum())
+        stats["crossed_low_bars"] = int(c_low.sum())
+        stats["crossed_close_bars"] = int(c_close.sum())
+        stats["crossed_any_bars"] = int((c_open | c_high | c_low | c_close).sum())
+
+    spread = float(default_spread)
+    for bid_col, ask_col in (
+        ("open", "ask_open"),
+        ("high", "ask_high"),
+        ("low", "ask_low"),
+        ("close", "ask_close"),
+    ):
+        nan_mask = merged[ask_col].isna()
+        if bool(nan_mask.any()):
+            merged.loc[nan_mask, ask_col] = merged.loc[nan_mask, bid_col] + spread
+
+    if bool(missing_mask.any()):
+        m = missing_mask
+        merged.loc[m, "ask_high"] = np.maximum(
+            merged.loc[m, "ask_high"].to_numpy(dtype=np.float64),
+            np.maximum(
+                merged.loc[m, "ask_open"].to_numpy(dtype=np.float64),
+                merged.loc[m, "ask_close"].to_numpy(dtype=np.float64),
+            ),
+        )
+        merged.loc[m, "ask_low"] = np.minimum(
+            merged.loc[m, "ask_low"].to_numpy(dtype=np.float64),
+            np.minimum(
+                merged.loc[m, "ask_open"].to_numpy(dtype=np.float64),
+                merged.loc[m, "ask_close"].to_numpy(dtype=np.float64),
+            ),
+        )
+
+    return merged, stats
 
 
 def _parse_year_month(value: str) -> tuple[int, int]:
@@ -172,7 +267,7 @@ def _fetch_day_json(
 
 
 def _fetch_month(
-    session: requests.Session,
+    session: requests.Session | None,
     canon_sym: str,
     year: int,
     month: int,
@@ -180,14 +275,16 @@ def _fetch_month(
     delay: float,
     timeout: float,
     max_retries: int,
-) -> pd.DataFrame:
+    workers: int = 1,
+) -> tuple[pd.DataFrame, dict[str, int]]:
     """Download all trading days of ``(year, month)`` for one symbol."""
     jetta_code = JETTA_SYMBOL_MAP[canon_sym]
+    cost_spec = get_cost_spec(canon_sym)
+    default_spread = float(cost_spec.spread_pts * cost_spec.point_size)
     _, last_day = calendar.monthrange(year, month)
     today_utc = dt.datetime.now(dt.timezone.utc).date()
 
-    day_frames: list[pd.DataFrame] = []
-
+    days: list[dt.date] = []
     for dom in range(1, last_day + 1):
         day = dt.date(year, month, dom)
         if day > today_utc:
@@ -195,48 +292,108 @@ def _fetch_month(
         # Skip Saturdays (markets closed globally; Sundays kept for late-UTC open)
         if day.weekday() == 5:
             continue
+        days.append(day)
 
+    def _fetch_one_day(
+        sess: requests.Session, day: dt.date
+    ) -> tuple[pd.DataFrame | None, dict[str, int]]:
         bid_json = _fetch_day_json(
-            session, jetta_code, "BID", day, timeout=timeout, max_retries=max_retries
+            sess, jetta_code, "BID", day, timeout=timeout, max_retries=max_retries
         )
         if delay > 0.0:
             time.sleep(delay + random.uniform(0.0, delay * 0.35))
 
         if bid_json is None:
-            continue
+            return None, _empty_ask_stats()
         bid_df = decode_jetta_candles(bid_json)
         if bid_df.empty:
-            continue
+            return None, _empty_ask_stats()
 
-        if include_ask:
-            ask_json = _fetch_day_json(
-                session, jetta_code, "ASK", day, timeout=timeout, max_retries=max_retries
-            )
-            if delay > 0.0:
-                time.sleep(delay + random.uniform(0.0, delay * 0.35))
-            if ask_json is not None:
-                ask_df = decode_jetta_candles(ask_json)
-                if not ask_df.empty:
-                    ask_df = ask_df.rename(
-                        columns={
-                            "open": "ask_open",
-                            "high": "ask_high",
-                            "low": "ask_low",
-                            "close": "ask_close",
-                        }
-                    )[["timestamp", "ask_open", "ask_high", "ask_low", "ask_close"]]
-                    bid_df = bid_df.merge(ask_df, on="timestamp", how="left")
-                    for col in ("ask_open", "ask_high", "ask_low", "ask_close"):
-                        bid_df[col] = bid_df[col].ffill().bfill()
+        if not include_ask:
+            st = _empty_ask_stats()
+            st["total_bars"] = int(len(bid_df))
+            return bid_df, st
 
-        day_frames.append(bid_df)
+        ask_json = _fetch_day_json(
+            sess, jetta_code, "ASK", day, timeout=timeout, max_retries=max_retries
+        )
+        if delay > 0.0:
+            time.sleep(delay + random.uniform(0.0, delay * 0.35))
+
+        ask_df: pd.DataFrame | None = None
+        if ask_json is not None:
+            raw_ask = decode_jetta_candles(ask_json)
+            if not raw_ask.empty:
+                ask_df = raw_ask.rename(
+                    columns={
+                        "open": "ask_open",
+                        "high": "ask_high",
+                        "low": "ask_low",
+                        "close": "ask_close",
+                    }
+                )[["timestamp", "ask_open", "ask_high", "ask_low", "ask_close"]]
+
+        return merge_bid_ask_day(bid_df, ask_df, default_spread)
+
+    day_frames: list[pd.DataFrame] = []
+    month_stats = _empty_ask_stats()
+
+    if workers <= 1 or len(days) <= 1:
+        own_session = session is None
+        sess = requests.Session() if own_session else session
+        if own_session:
+            sess.headers.update(DEFAULT_HEADERS)
+        try:
+            results = [_fetch_one_day(sess, day) for day in days]
+        finally:
+            if own_session:
+                sess.close()
+    else:
+        tls = threading.local()
+        sessions: list[requests.Session] = []
+        sessions_lock = threading.Lock()
+
+        def _get_session() -> requests.Session:
+            s = getattr(tls, "session", None)
+            if s is None:
+                s = requests.Session()
+                s.headers.update(DEFAULT_HEADERS)
+                tls.session = s
+                with sessions_lock:
+                    sessions.append(s)
+            return s
+
+        def _worker(day: dt.date) -> tuple[pd.DataFrame | None, dict[str, int]]:
+            return _fetch_one_day(_get_session(), day)
+
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                results = list(pool.map(_worker, days))
+        finally:
+            for s in sessions:
+                s.close()
+
+    for frame, st in results:
+        if frame is not None and not frame.empty:
+            day_frames.append(frame)
+        for k in ASK_STAT_KEYS:
+            month_stats[k] += int(st[k])
 
     if not day_frames:
-        return pd.DataFrame(columns=EMPTY_COLS)
-    return pd.concat(day_frames, ignore_index=True)
+        cols = EMPTY_COLS + (list(OPTIONAL_ASK_COLUMNS) if include_ask else [])
+        return pd.DataFrame(columns=cols), month_stats
+
+    month_df = pd.concat(day_frames, ignore_index=True)
+    month_df = month_df.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
+    return month_df, month_stats
 
 
-def _merge_monthly_parquets(canon_sym: str, raw_sym_dir: Path, out_path: Path) -> int:
+def _merge_monthly_parquets(
+    canon_sym: str,
+    raw_sym_dir: Path,
+    out_path: Path,
+    include_ask: bool = False,
+) -> int:
     """Merge all cached monthly Parquet files for ``canon_sym`` into one UTC file."""
     month_files = sorted(raw_sym_dir.glob("*.parquet"))
     if not month_files:
@@ -244,10 +401,28 @@ def _merge_monthly_parquets(canon_sym: str, raw_sym_dir: Path, out_path: Path) -
         return 0
 
     frames = []
+    agg_stats = _empty_ask_stats()
+    missing_ask_files: list[str] = []
     for mf in month_files:
         part = pd.read_parquet(mf)
         if not part.empty:
+            if include_ask and not set(OPTIONAL_ASK_COLUMNS).issubset(part.columns):
+                missing_ask_files.append(mf.name)
             frames.append(part)
+        if include_ask:
+            meta_file = mf.with_name(mf.stem + ".meta.json")
+            if meta_file.exists():
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                for k in ASK_STAT_KEYS:
+                    agg_stats[k] += int(meta.get(k, 0))
+
+    if include_ask and missing_ask_files:
+        print(
+            f"[{canon_sym}] Skipping consolidated merge: {len(missing_ask_files)} cached month(s) "
+            f"lack Ask columns (e.g. {missing_ask_files[:3]}). Finish --include-ask download to merge.",
+            flush=True,
+        )
+        return 0
 
     if not frames:
         merged = pd.DataFrame(columns=EMPTY_COLS)
@@ -255,7 +430,53 @@ def _merge_monthly_parquets(canon_sym: str, raw_sym_dir: Path, out_path: Path) -
         merged = pd.concat(frames, ignore_index=True)
 
     save_m1_parquet(merged, out_path, compression="zstd", strict_ohlc=True)
-    return int(len(merged))
+    merged_rows = int(len(merged))
+
+    if include_ask and not merged.empty and set(OPTIONAL_ASK_COLUMNS).issubset(merged.columns):
+        # Cross-check crossed-quote counts directly on deduplicated merged dataset
+        dedup = merged.sort_values("timestamp", kind="mergesort").drop_duplicates(
+            subset=["timestamp"], keep="last"
+        )
+        c_open = dedup["ask_open"] < dedup["open"]
+        c_high = dedup["ask_high"] < dedup["high"]
+        c_low = dedup["ask_low"] < dedup["low"]
+        c_close = dedup["ask_close"] < dedup["close"]
+        spec = get_cost_spec(canon_sym)
+        audit = {
+            "symbol": canon_sym,
+            "default_spread_pts": float(spec.spread_pts),
+            "default_spread_price": float(spec.spread_pts * spec.point_size),
+            "merged_rows": int(len(dedup)),
+            "sum_monthly_rows": int(agg_stats["total_bars"]),
+            "missing_ask_bars": int(agg_stats["missing_ask_bars"]),
+            "missing_ask_days": int(agg_stats["missing_ask_days"]),
+            "crossed_any_bars": int((c_open | c_high | c_low | c_close).sum()),
+            "crossed_open_bars": int(c_open.sum()),
+            "crossed_high_bars": int(c_high.sum()),
+            "crossed_low_bars": int(c_low.sum()),
+            "crossed_close_bars": int(c_close.sum()),
+        }
+        audit_path = out_path.parent / f"{canon_sym}_ask_audit.json"
+        audit_path.write_text(json.dumps(audit, indent=2), encoding="utf-8")
+        print(
+            f"[{canon_sym}] Ask audit saved -> {audit_path} "
+            f"(missing={audit['missing_ask_bars']:,} bars / {audit['missing_ask_days']} days, "
+            f"crossed_any={audit['crossed_any_bars']:,} bars)",
+            flush=True,
+        )
+        merged_rows = int(len(dedup))
+
+    return merged_rows
+
+
+def _month_has_ask_cache(month_file: Path, meta_file: Path) -> bool:
+    if not (month_file.exists() and meta_file.exists()):
+        return False
+    try:
+        names = set(pq.read_schema(month_file).names)
+    except Exception:
+        return False
+    return set(OPTIONAL_ASK_COLUMNS).issubset(names)
 
 
 def fetch_symbol(
@@ -268,6 +489,7 @@ def fetch_symbol(
     timeout: float = 20.0,
     max_retries: int = 5,
     force: bool = False,
+    workers: int = 1,
 ) -> Path:
     """Download missing months and update consolidated M1 Parquet for ``symbol``."""
     canon = canonical_symbol(symbol)
@@ -295,16 +517,20 @@ def fetch_symbol(
                 continue
 
             month_file = raw_sym_dir / f"{year:04d}-{month:02d}.parquet"
+            meta_file = raw_sym_dir / f"{year:04d}-{month:02d}.meta.json"
             # Avoid permanently caching an incomplete current month unless forced/absent
             is_current_month = (year, month) == (today_utc.year, today_utc.month)
 
-            if month_file.exists() and not force and not is_current_month:
+            can_skip = month_file.exists() and (
+                _month_has_ask_cache(month_file, meta_file) if include_ask else True
+            )
+            if can_skip and not force and not is_current_month:
                 skipped += 1
                 print(f"[{canon}] {year:04d}-{month:02d} cached (skipping)")
                 continue
 
             print(f"[{canon}] Downloading {year:04d}-{month:02d} ...", flush=True)
-            month_df = _fetch_month(
+            month_df, month_stats = _fetch_month(
                 session=session,
                 canon_sym=canon,
                 year=year,
@@ -313,14 +539,25 @@ def fetch_symbol(
                 delay=delay,
                 timeout=timeout,
                 max_retries=max_retries,
+                workers=workers,
             )
             save_m1_parquet(month_df, month_file, compression="zstd", strict_ohlc=True)
+            if include_ask:
+                meta_file.write_text(json.dumps(month_stats, indent=2), encoding="utf-8")
             downloaded += 1
-            print(f"[{canon}] {year:04d}-{month:02d} saved ({len(month_df):,} M1 bars)", flush=True)
+            extra = (
+                f", miss_ask={month_stats['missing_ask_bars']}, crossed={month_stats['crossed_any_bars']}"
+                if include_ask
+                else ""
+            )
+            print(
+                f"[{canon}] {year:04d}-{month:02d} saved ({len(month_df):,} M1 bars{extra})",
+                flush=True,
+            )
     finally:
         session.close()
 
-    total_rows = _merge_monthly_parquets(canon, raw_sym_dir, out_path)
+    total_rows = _merge_monthly_parquets(canon, raw_sym_dir, out_path, include_ask=include_ask)
     print(
         f"[{canon}] Complete: downloaded={downloaded}, skipped={skipped}, "
         f"merged_rows={total_rows:,} -> {out_path}"
@@ -351,6 +588,12 @@ def parse_args() -> argparse.Namespace:
         default=0.12,
         help="Polite base delay in seconds between HTTP requests (default: 0.12).",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Concurrent daily fetch workers within each month (default: 1).",
+    )
     parser.add_argument("--timeout", type=float, default=20.0, help="HTTP request timeout seconds.")
     parser.add_argument("--max-retries", type=int, default=5, help="Max retries per day on error.")
     parser.add_argument("--force", action="store_true", help="Re-download existing monthly caches.")
@@ -378,6 +621,7 @@ def main() -> None:
             timeout=args.timeout,
             max_retries=args.max_retries,
             force=args.force,
+            workers=args.workers,
         )
 
 

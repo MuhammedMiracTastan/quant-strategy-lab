@@ -10,6 +10,8 @@ data/raw_monthly/
 reports/*
 !reports/*.md
 !reports/*.png
+reports_before/
+reports_stage1_fixed_spread/
 
 # Python caches & build artifacts
 __pycache__/
