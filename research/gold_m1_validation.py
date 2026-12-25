@@ -31,8 +31,19 @@ import pandas as pd
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from analytics.metrics import PerformanceMetrics, compute_drawdown_series, compute_metrics
-from analytics.robustness import run_monte_carlo_bootstrap
+from analytics.metrics import (
+    PerformanceMetrics,
+    compute_drawdown_series,
+    compute_metrics,
+    format_underwater_days,
+)
+from analytics.multiple_testing import (
+    N_FAMILY_GOLD,
+    N_REPO_TOTAL,
+    bonferroni_adjust,
+    build_variant_inventory_df,
+)
+from analytics.robustness import run_monte_carlo_block_bootstrap, run_monte_carlo_bootstrap
 from data.loader import dataframe_to_arrays, load_m1_parquet
 from engine.costs import InstrumentCostSpec, get_cost_spec
 from engine.simulator import (
@@ -40,6 +51,7 @@ from engine.simulator import (
     ACTION_MARKET_SHORT,
     SimulationResult,
     _unrealized_net_return,
+    build_effective_ask_arrays,
     run_simulation,
 )
 from engine.timezone import DEFAULT_SERVER_TZ, ServerTimeArrays, utc_ns_to_server_components
@@ -135,6 +147,8 @@ def compute_worst_intraday_loss_core(
     high: np.ndarray,
     low: np.ndarray,
     close: np.ndarray,
+    ask_high: np.ndarray,
+    ask_close: np.ndarray,
     server_date_id: np.ndarray,
     server_weekday: np.ndarray,
     trade_entry_idx: np.ndarray,
@@ -142,7 +156,6 @@ def compute_worst_intraday_loss_core(
     trade_direction: np.ndarray,
     trade_raw_entry: np.ndarray,
     trade_net_return: np.ndarray,
-    spread_price: float,
     slippage_price: float,
     commission_rate: float,
     swap_long_daily: float,
@@ -151,8 +164,9 @@ def compute_worst_intraday_loss_core(
 ) -> tuple[float, int]:
     """Compute worst single calendar-day bar-level MTM drawdown vs day-start equity.
 
-    Returns ``(worst_day_mtm_loss_frac, worst_day_date_id)``.
-    The returned loss is non-positive (e.g. ``-0.0235`` = ``-2.35%``).
+    Uses executable exit-side prices without double-counting spread:
+      - Long adverse = Bid low, EOD = Bid close
+      - Short adverse = Ask high, EOD = Ask close
     """
     n = high.shape[0]
     n_tr = trade_entry_idx.shape[0]
@@ -172,29 +186,24 @@ def compute_worst_intraday_loss_core(
 
     for i in range(n):
         if i > 0 and server_date_id[i] != cur_date:
-            # Finalize previous calendar day
             if day_start_eq > 0.0:
                 d_loss = day_min_eq / day_start_eq - 1.0
                 if d_loss < worst_loss:
                     worst_loss = d_loss
                     worst_date = cur_date
 
-            # Check if a trade spans overnight into this new day
             if t_idx < n_tr and trade_entry_idx[t_idx] < i and i <= trade_exit_idx[t_idx]:
                 if server_date_id[i] > cur_date:
                     days_mult = 3.0 if server_weekday[i - 1] == swap_3x_weekday else 1.0
                     s_rate = swap_long_daily if trade_direction[t_idx] == 1 else swap_short_daily
                     swap_cost -= s_rate * trade_raw_entry[t_idx] * days_mult
-                # Start-of-day equity is prior close equity approximated via current realized + open MTM at bar open
-                # Better: track prev_close_eq directly from previous bar (passed via close not needed; day_start_eq updated below)
-                day_start_eq = prev_eq_end_of_day  # noqa: F821
+                day_start_eq = prev_eq_end_of_day
             else:
                 day_start_eq = realized_eq
 
             day_min_eq = day_start_eq
             cur_date = server_date_id[i]
 
-        # Track bar MTM equity if inside trade t_idx
         if t_idx < n_tr and i >= trade_entry_idx[t_idx]:
             d = trade_direction[t_idx]
             re = trade_raw_entry[t_idx]
@@ -202,7 +211,6 @@ def compute_worst_intraday_loss_core(
                 swap_cost = 0.0
 
             if i == trade_exit_idx[t_idx]:
-                # Trade closes on this bar; realized equity reflects exact SL/TP/trailing exit
                 realized_eq = max(0.0, realized_eq * (1.0 + trade_net_return[t_idx]))
                 if realized_eq < day_min_eq:
                     day_min_eq = realized_eq
@@ -210,15 +218,16 @@ def compute_worst_intraday_loss_core(
                 swap_cost = 0.0
                 t_idx += 1
             else:
-                adv_px = low[i] if d == 1 else high[i]
+                adv_px = low[i] if d == 1 else ask_high[i]
                 unr_adv = _unrealized_net_return(
-                    adv_px, d, re, spread_price, slippage_price, commission_rate, swap_cost
+                    adv_px, d, re, slippage_price, commission_rate, swap_cost
                 )
                 eq_adv = max(0.0, realized_eq * (1.0 + unr_adv))
                 if eq_adv < day_min_eq:
                     day_min_eq = eq_adv
+                eod_px = close[i] if d == 1 else ask_close[i]
                 unr_close = _unrealized_net_return(
-                    close[i], d, re, spread_price, slippage_price, commission_rate, swap_cost
+                    eod_px, d, re, slippage_price, commission_rate, swap_cost
                 )
                 prev_eq_end_of_day = max(0.0, realized_eq * (1.0 + unr_close))
         else:
@@ -288,14 +297,18 @@ def _compute_exact_worst_day_mtm(
     """Compute exact worst calendar-day bar-level MTM loss using EOD anchors."""
     if len(sim.trades) == 0:
         return 0.0, 0
-    spread_price, slippage_price, comm_rate, swap_l, swap_s, swap_3x = (
+    base_spread_price = float(cost_spec.spread_pts * cost_spec.point_size)
+    _, slippage_price, comm_rate, swap_l, swap_s, swap_3x = (
         cost_spec.to_kernel_params(cost_multiplier)
     )
+    _, ask_h, _, ask_c = build_effective_ask_arrays(arrays, base_spread_price, cost_multiplier)
     trades = sim.trades
     worst_loss, worst_date = compute_worst_intraday_loss_core(
         arrays["high"],
         arrays["low"],
         arrays["close"],
+        ask_h,
+        ask_c,
         server_time.server_date_id,
         server_time.weekday,
         np.ascontiguousarray(trades["entry_idx"], dtype=np.int64),
@@ -303,7 +316,6 @@ def _compute_exact_worst_day_mtm(
         np.ascontiguousarray(trades["direction"], dtype=np.int8),
         np.ascontiguousarray(trades["raw_entry_price"], dtype=np.float64),
         np.ascontiguousarray(trades["net_return"], dtype=np.float64),
-        spread_price,
         slippage_price,
         comm_rate,
         swap_l,
@@ -334,7 +346,7 @@ def _max_losing_streak(trade_returns: np.ndarray) -> int:
 
 
 def _verify_zero_lookahead(arrays: dict[str, np.ndarray], server_time: ServerTimeArrays) -> None:
-    """Assert V1 and V3 signals on [0..t] are bit-for-bit invariant to future shocks."""
+    """Assert V1 and V3 signals on [0..t] are numerically identical under future shocks."""
     slice_n = min(60_000, arrays["open"].shape[0])
     sub = {k: v[:slice_n].copy() for k, v in arrays.items()}
     h1_orig = compute_causal_h1_features(sub, lookback_hours=175)
@@ -378,6 +390,7 @@ def _metrics_row(label: str, split: str, m: PerformanceMetrics) -> dict:
         "Sharpe": m.sharpe,
         "Calmar": m.calmar,
         "MaxDD%": m.max_drawdown * 100.0,
+        "Max_UW": format_underwater_days(m.max_underwater_days, m.max_underwater_unrecovered),
         "Prof_Years": py_str,
         "Avg_bps": m.avg_trade_return * 10_000.0,
         "t_stat": m.t_stat,
@@ -422,7 +435,7 @@ def _plot_equity_is_oos(
 
     split_naive = split_dt.tz_convert(None)
     for ax in (ax1, ax2):
-        ax.axvline(split_naive, color="#c53030", linestyle="--", linewidth=1.4, label="IS / OOS Split (2022-01-01)")
+        ax.axvline(split_naive, color="#c53030", linestyle="--", linewidth=1.4, label="Sub-Period Split (2022-01-01; Not True OOS)")
         ax.grid(True, alpha=0.28)
 
     ax1.axhline(1.0, color="gray", linestyle=":", linewidth=0.9)
@@ -447,11 +460,11 @@ def _plot_slippage_frontier(frontier_df: pd.DataFrame, out_path: Path) -> None:
 
     styles = [
         ("V1_M1_NoTP_All", "Full", "-", "o", "#1a365d"),
-        ("V1_M1_NoTP_All", "IS", "--", "^", "#63b3ed"),
-        ("V1_M1_NoTP_All", "OOS", ":", "s", "#2b6cb0"),
+        ("V1_M1_NoTP_All", "2016-2021", "--", "^", "#63b3ed"),
+        ("V1_M1_NoTP_All", "2022-2026*", ":", "s", "#2b6cb0"),
         ("V3_M1_NoTP_VolFilter_All", "Full", "-", "o", "#c05621"),
-        ("V3_M1_NoTP_VolFilter_All", "IS", "--", "^", "#f6ad55"),
-        ("V3_M1_NoTP_VolFilter_All", "OOS", ":", "s", "#dd6b20"),
+        ("V3_M1_NoTP_VolFilter_All", "2016-2021", "--", "^", "#f6ad55"),
+        ("V3_M1_NoTP_VolFilter_All", "2022-2026*", ":", "s", "#dd6b20"),
     ]
 
     for var, split, ls, mk, col in styles:
@@ -545,17 +558,17 @@ def main() -> None:
     ]
 
     # ------------------------------------------------------------------
-    # SECTION 1: IS / OOS / Full comparison (1.0x Cost)
+    # SECTION 1: Sub-Period (2016-2021 vs 2022-2026*) vs Full (1.0x Cost)
     # ------------------------------------------------------------------
-    print("Running Section 1: IS / OOS / Full comparison ...", flush=True)
+    print("Running Section 1: Sub-Period / Full comparison ...", flush=True)
     comp_rows = []
     sims_full: dict[str, SimulationResult] = {}
     metrics_map: dict[tuple[str, str], PerformanceMetrics] = {}
 
     for name, sig in candidates:
         for split_lbl, s_i, e_i in [
-            ("IS (2016-2021)", 0, split_idx),
-            ("OOS (2022-2026)", split_idx, n_bars),
+            ("2016-2021 Sub-Period", 0, split_idx),
+            ("2022-2026 Sub-Period*", split_idx, n_bars),
             ("Full (2016-2026)", 0, n_bars),
         ]:
             arr_s, st_s, sig_s = slice_inputs(arrays, server_time, sig, s_i, e_i)
@@ -610,7 +623,7 @@ def main() -> None:
 
     frontier_rows = []
     for var_name, sig in [("V1_M1_NoTP_All", sig_v1), ("V3_M1_NoTP_VolFilter_All", sig_v3)]:
-        for split_lbl, s_i, e_i in [("Full", 0, n_bars), ("IS", 0, split_idx), ("OOS", split_idx, n_bars)]:
+        for split_lbl, s_i, e_i in [("Full", 0, n_bars), ("2016-2021", 0, split_idx), ("2022-2026*", split_idx, n_bars)]:
             arr_s, st_s, sig_s = slice_inputs(arrays, server_time, sig, s_i, e_i)
             for sc_name, c_spec, c_mult in cost_scenarios:
                 sim = run_simulation(arr_s, st_s, sig_s, c_spec, cost_multiplier=c_mult)
@@ -637,47 +650,65 @@ def main() -> None:
     frontier_df = pd.DataFrame(frontier_rows)
 
     # ------------------------------------------------------------------
-    # SECTION 3: 3x3 Plateau / Overfitting Check (V1, 1.0x Full)
+    # SECTION 3: Separate 3x3 Plateau Checks (V1 and V3 independently, 1.0x Full)
     # ------------------------------------------------------------------
-    print("Running Section 3: 3x3 Plateau Check ...", flush=True)
+    print("Running Section 3: Separate 3x3 Plateau Checks (V1 & V3) ...", flush=True)
     lookbacks = [125, 175, 225]
     pcts = [0.004, 0.005, 0.006]
-    plateau_rows = []
-    pf_grid: dict[tuple, float] = {}
-    sh_grid: dict[tuple, float] = {}
 
-    for lb in lookbacks:
-        h1_lb = h1_175 if lb == 175 else compute_causal_h1_features(arrays, lookback_hours=lb)
-        for p in pcts:
-            p_lbl = f"{p * 100:.2f}%"
-            sig_g = build_m1_breakout_signals(arrays, h1_lb, sl_pct=p, tp_pct=None, trail_act_pct=p, trail_off_pct=p)
-            sim_g = run_simulation(arrays, server_time, sig_g, full_cost, cost_multiplier=1.0)
-            m_g = compute_metrics(sim_g.trades, sim_g.daily_returns, bar_max_drawdown=sim_g.bar_max_drawdown)
-            _, _, py_str = _profitable_years_label(m_g)
-            pf_grid[(f"{lb}h", p_lbl)] = m_g.profit_factor
-            sh_grid[(f"{lb}h", p_lbl)] = m_g.sharpe
-            plateau_rows.append(
-                {
-                    "Lookback_h": lb,
-                    "SL_Trail%": p_lbl,
-                    "Trades": m_g.total_trades,
-                    "WR%": m_g.win_rate * 100.0,
-                    "PF": m_g.profit_factor,
-                    "Total_Ret%": m_g.total_return * 100.0,
-                    "Sharpe": m_g.sharpe,
-                    "MaxDD%": m_g.max_drawdown * 100.0,
-                    "Prof_Years": py_str,
-                    "t_stat": m_g.t_stat,
-                    "p_val": m_g.p_value,
-                }
-            )
-    plateau_df = pd.DataFrame(plateau_rows)
+    h1_cache = {
+        lb: (h1_175 if lb == 175 else compute_causal_h1_features(arrays, lookback_hours=lb))
+        for lb in lookbacks
+    }
+
+    def _run_plateau(use_vol_filter: bool) -> tuple[pd.DataFrame, dict[tuple, float], dict[tuple, float]]:
+        rows = []
+        pf_g: dict[tuple, float] = {}
+        sh_g: dict[tuple, float] = {}
+        for lb in lookbacks:
+            h1_lb = h1_cache[lb]
+            for p in pcts:
+                p_lbl = f"{p * 100:.2f}%"
+                if use_vol_filter:
+                    sig_g = build_m1_volfilter_signals(
+                        arrays, h1_lb, sl_pct=p, trail_act_pct=p, trail_off_pct=p
+                    )
+                else:
+                    sig_g = build_m1_breakout_signals(
+                        arrays, h1_lb, sl_pct=p, tp_pct=None, trail_act_pct=p, trail_off_pct=p
+                    )
+                sim_g = run_simulation(arrays, server_time, sig_g, full_cost, cost_multiplier=1.0)
+                m_g = compute_metrics(sim_g.trades, sim_g.daily_returns, bar_max_drawdown=sim_g.bar_max_drawdown)
+                _, _, py_str = _profitable_years_label(m_g)
+                pf_g[(f"{lb}h", p_lbl)] = m_g.profit_factor
+                sh_g[(f"{lb}h", p_lbl)] = m_g.sharpe
+                rows.append(
+                    {
+                        "Lookback_h": lb,
+                        "SL_Trail%": p_lbl,
+                        "Trades": m_g.total_trades,
+                        "WR%": m_g.win_rate * 100.0,
+                        "PF": m_g.profit_factor,
+                        "Total_Ret%": m_g.total_return * 100.0,
+                        "Sharpe": m_g.sharpe,
+                        "MaxDD%": m_g.max_drawdown * 100.0,
+                        "Max_UW": format_underwater_days(m_g.max_underwater_days, m_g.max_underwater_unrecovered),
+                        "Prof_Years": py_str,
+                        "t_stat": m_g.t_stat,
+                        "p_val": m_g.p_value,
+                    }
+                )
+        return pd.DataFrame(rows), pf_g, sh_g
+
+    v1_plateau_df, v1_pf_grid, v1_sh_grid = _run_plateau(use_vol_filter=False)
+    v3_plateau_df, v3_pf_grid, v3_sh_grid = _run_plateau(use_vol_filter=True)
 
     # ------------------------------------------------------------------
-    # SECTION 4: Tail Risk & Prop-Firm Metrics (V1..V4, 1.0x Full)
+    # SECTION 4: Tail Risk, Max Underwater & Block Bootstrap (V1..V4, 1.0x Full)
     # ------------------------------------------------------------------
-    print("Running Section 4: Tail Risk & Monte Carlo (1,000 iters each) ...", flush=True)
+    print("Running Section 4: Tail Risk & Monte Carlo (IID / Block b=5 / Block b=10) ...", flush=True)
     tail_rows = []
+    mc_cmp_rows = []
     tail_map: dict[str, dict] = {}
     for name, _ in candidates:
         sim = sims_full[name]
@@ -687,12 +718,15 @@ def main() -> None:
         max_streak = _max_losing_streak(rets)
         worst_eod_day = float(sim.daily_returns.min() * 100.0) if not sim.daily_returns.empty else 0.0
         worst_mtm_loss, worst_mtm_date = _compute_exact_worst_day_mtm(arrays, server_time, sim, full_cost, 1.0)
-        mc = run_monte_carlo_bootstrap(rets, n_iterations=1000, seed=42)
+        mc_iid = run_monte_carlo_bootstrap(rets, n_iterations=1000, seed=42, block_size=1)
+        mc_b5 = run_monte_carlo_block_bootstrap(rets, block_size=5, n_iterations=1000, seed=42)
+        mc_b10 = run_monte_carlo_block_bootstrap(rets, block_size=10, n_iterations=1000, seed=42)
         rec_str = (
             f"{m.max_dd_recovery_days}d"
             if (m.dd_recovered and m.max_dd_recovery_days is not None)
             else f">{m.max_dd_recovery_days}d (unrec)"
         )
+        uw_str = format_underwater_days(m.max_underwater_days, m.max_underwater_unrecovered)
         row = {
             "Variant": name,
             "Worst_Trade%": worst_trade,
@@ -703,58 +737,97 @@ def main() -> None:
             "Worst_Day_Date": str(worst_mtm_date),
             "MaxDD%": m.max_drawdown * 100.0,
             "Recovery": rec_str,
-            "MC_Med_DD%": mc.median_dd * 100.0,
-            "MC_P95_DD%": mc.p95_worst_dd * 100.0,
-            "MC_CI95_High%": mc.ci95_high_dd * 100.0,
+            "Max_UW": uw_str,
+            "MC_IID_P95%": mc_iid.p95_worst_dd * 100.0,
+            "MC_Blk5_P95%": mc_b5.p95_worst_dd * 100.0,
+            "MC_Blk10_P95%": mc_b10.p95_worst_dd * 100.0,
         }
         tail_rows.append(row)
         tail_map[name] = row
+        mc_cmp_rows.append(
+            {
+                "Variant": name,
+                "Observed_DD%": mc_iid.observed_max_dd * 100.0,
+                "IID_MedDD%": mc_iid.median_dd * 100.0,
+                "IID_P95%": mc_iid.p95_worst_dd * 100.0,
+                "IID_MedRet%": mc_iid.median_total_return * 100.0,
+                "Blk5_MedDD%": mc_b5.median_dd * 100.0,
+                "Blk5_P95%": mc_b5.p95_worst_dd * 100.0,
+                "Blk5_MedRet%": mc_b5.median_total_return * 100.0,
+                "Blk10_MedDD%": mc_b10.median_dd * 100.0,
+                "Blk10_P95%": mc_b10.p95_worst_dd * 100.0,
+                "Blk10_MedRet%": mc_b10.median_total_return * 100.0,
+            }
+        )
     tail_df = pd.DataFrame(tail_rows)
+    mc_cmp_df = pd.DataFrame(mc_cmp_rows)
 
     # ------------------------------------------------------------------
-    # PASS / FAIL Scorecard
+    # Honest Bonferroni-Adjusted Executive Scorecard
     # ------------------------------------------------------------------
-    n_plateau_pass = int((plateau_df["PF"] > 1.05).sum())
+    n_v1_pass = int((v1_plateau_df["PF"] > 1.05).sum())
+    n_v3_pass = int((v3_plateau_df["PF"] > 1.05).sum())
     score_rows = []
     for name, _ in candidates:
-        m_is = metrics_map[(name, "IS (2016-2021)")]
-        m_oos = metrics_map[(name, "OOS (2022-2026)")]
+        m_sub1 = metrics_map[(name, "2016-2021 Sub-Period")]
+        m_sub2 = metrics_map[(name, "2022-2026 Sub-Period*")]
         m_full = metrics_map[(name, "Full (2016-2026)")]
         t_row = tail_map[name]
 
-        g_is = (m_is.profit_factor >= 1.05) and (m_is.total_return > 0.0)
-        g_oos = (m_oos.profit_factor >= 1.15) and (m_oos.sharpe >= 0.50)
-        g_stat = (m_full.t_stat >= 1.96) and (m_full.p_value <= 0.05)
-        g_plat = n_plateau_pass >= 7
-        g_risk = (t_row["Worst_Day_MTM%"] > -4.0) and (t_row["MC_P95_DD%"] <= 25.0)
+        p_raw = m_full.p_value
+        p_bf = bonferroni_adjust(p_raw, N_FAMILY_GOLD)
+        p_br = bonferroni_adjust(p_raw, N_REPO_TOTAL)
+
+        g_sub1 = (m_sub1.profit_factor >= 1.05) and (m_sub1.total_return > 0.0)
+        g_sub2 = (m_sub2.profit_factor >= 1.15) and (m_sub2.sharpe >= 0.50)
+        g_stat_raw = (m_full.t_stat >= 1.96) and (p_raw <= 0.05)
+        g_stat_bonf = p_bf <= 0.05
+        g_risk = (t_row["Worst_Day_MTM%"] > -4.0) and (t_row["MC_IID_P95%"] <= 25.0)
+
+        if name == "V1_M1_NoTP_All":
+            g_plat: bool | None = n_v1_pass >= 7
+            plat_lbl = f"{'PASS' if g_plat else 'FAIL'} (V1: {n_v1_pass}/9)"
+        elif name == "V3_M1_NoTP_VolFilter_All":
+            g_plat = n_v3_pass >= 7
+            plat_lbl = f"{'PASS' if g_plat else 'FAIL'} (V3: {n_v3_pass}/9)"
+        else:
+            g_plat = None
+            plat_lbl = "N/A (All-side only)"
 
         if name in ("V1_M1_NoTP_All", "V3_M1_NoTP_VolFilter_All"):
             sub_f = frontier_df[(frontier_df["Variant"] == name) & (frontier_df["Split"] == "Full")].set_index("Scenario")
             hs15_pf = float(sub_f.loc["HighSlip_15", "PF"])
             c15_pf = float(sub_f.loc["1.5x", "PF"])
-            g_exec = (hs15_pf >= 1.05) and (c15_pf >= 1.05)
+            g_exec: bool | None = (hs15_pf >= 1.05) and (c15_pf >= 1.05)
             exec_lbl = f"{'PASS' if g_exec else 'FAIL'} (HS15={hs15_pf:.2f}, 1.5x={c15_pf:.2f})"
         else:
             g_exec = None
             exec_lbl = "N/A"
 
-        core_checks = [g_is, g_oos, g_stat, g_plat, g_risk] + ([g_exec] if g_exec is not None else [])
-        n_ok = sum(1 for x in core_checks if x)
-        if n_ok == len(core_checks):
+        op_checks = [g_sub1, g_sub2, g_risk]
+        if g_plat is not None:
+            op_checks.append(g_plat)
+        if g_exec is not None:
+            op_checks.append(g_exec)
+        op_ok = all(op_checks)
+
+        if op_ok and g_stat_bonf:
             verdict = "PASS"
-        elif n_ok >= len(core_checks) - 1 and g_oos and g_risk and g_stat:
-            verdict = "CONDITIONAL PASS"
+        elif op_ok and g_stat_raw and not g_stat_bonf:
+            verdict = "BORDERLINE / FAILS BONFERRONI"
         else:
             verdict = "FAIL"
 
         score_rows.append(
             {
                 "Variant": name,
-                "IS_Edge": "PASS" if g_is else "FAIL",
-                "OOS_Edge": "PASS" if g_oos else "FAIL",
-                "Stat_Sig": "PASS" if g_stat else "FAIL",
+                "Sub16_21_Edge": "PASS" if g_sub1 else "FAIL",
+                "Sub22_26_Edge": "PASS" if g_sub2 else "FAIL",
+                "p_raw": f"{p_raw:.4f}",
+                f"p_bonf_fam(N={N_FAMILY_GOLD})": f"{p_bf:.4f}",
+                f"p_bonf_repo(N={N_REPO_TOTAL})": f"{p_br:.4f}",
                 "Exec_Frontier": exec_lbl,
-                "Plateau_3x3": f"{'PASS' if g_plat else 'FAIL'} ({n_plateau_pass}/9)",
+                "Plateau_3x3": plat_lbl,
                 "Prop_Risk": "PASS" if g_risk else "FAIL",
                 "Verdict": verdict,
             }
@@ -771,21 +844,25 @@ def main() -> None:
     _plot_slippage_frontier(frontier_df, p_fr)
 
     md_lines = [
-        "# Gold (`XAUUSD`) Final Stress-Test & Validation: `M1_close + no_tp_trail_0.50%`",
+        "# Gold (`XAUUSD`) Stress-Test & Validation: `M1_close + no_tp_trail_0.50%`",
         "",
-        f"- **Dataset:** `data/parquet/XAUUSD_M1.parquet` (`{n_bars:,}` M1 bars, `{start_utc}` → `{end_utc}`)",
+        f"- **Dataset:** `data/parquet/XAUUSD_M1.parquet` (`{n_bars:,}` M1 bars, `{start_utc}` → `{end_utc}`, real Dukascopy Bid/Ask)",
         f"- **Broker Server TZ:** `{DEFAULT_SERVER_TZ}` (EET/EEST, DST-aware)",
-        f"- **Engine:** Production `engine.simulator.run_simulation` (SL-before-TP, zero look-ahead verified for `V1` & `V3`)",
-        f"- **IS / OOS Split:** IS `< 2022-01-01 UTC` (`2016–2021`) | OOS `>= 2022-01-01 UTC` (`2022–2026`)",
+        f"- **Engine:** Production `engine.simulator.run_simulation` (SL-before-TP, zero look-ahead checked for `V1` & `V3`)",
+        "- **Sub-Period Split:** `2016–2021 Sub-Period` (`< 2022-01-01 UTC`) | `2022–2026 Sub-Period*` (`>= 2022-01-01 UTC`) — *NOT a true out-of-sample holdout: `M1_close`, `no_tp`, and the ATR regime filter were selected after inspecting the full 2016–2026 dataset.*",
         f"- **Volatility Filter (`V3`, `V4`):** Strictly shifted completed H1 `ATR(24) > rolling 30d median(ATR(24))` (`shift(1)`)",
         "",
-        "## Executive `PASS / FAIL` Scorecard",
+        "## Executive Multiple-Testing Scorecard",
         "",
-        "_Gates: IS (`PF >= 1.05, Ret > 0`), OOS (`PF >= 1.15, Sharpe >= 0.50`), Stat Sig (`t >= 1.96, p <= 0.05`), Exec Frontier (`HS15 PF >= 1.05 & 1.5x PF >= 1.05`), Plateau (`>=7/9 PF > 1.05`), Prop Risk (`Worst Daily MTM > -4.0% & MC P95 DD <= 25.0%`)._",
+        f"_Operational gates: `Sub16_21` (`PF >= 1.05, Ret > 0`), `Sub22_26*` (`PF >= 1.15, Sharpe >= 0.50`), `Exec_Frontier` (`HS15 PF >= 1.05 & 1.5x PF >= 1.05`), `Plateau_3x3` (`>=7/9 PF > 1.05`, evaluated **separately** for V1 and V3), `Prop_Risk` (`Worst Daily MTM > -4.0% & MC IID P95 DD <= 25.0%`). `PASS` requires all operational gates AND `p_bonf_fam (N={N_FAMILY_GOLD}) <= 0.05`. Variants passing operational gates and `p_raw <= 0.05` but failing Bonferroni are honestly labeled `BORDERLINE / FAILS BONFERRONI`._",
         "",
         _df_to_md(score_df),
         "",
-        "## 1. Strict IS (`2016–2021`) vs. OOS (`2022–2026`) vs. Full (`2016–2026`) (`1.0x` Cost)",
+        "### Multiple-Testing Variant Inventory",
+        "",
+        _df_to_md(build_variant_inventory_df(), int_cols={"Structural", "Param_Grid", "N_Total"}),
+        "",
+        "## 1. Sub-Period (`2016–2021` vs. `2022–2026*`) vs. Full (`2016–2026`) (`1.0x` Real Ask)",
         "",
         _df_to_md(comp_df, int_cols={"Trades"}),
         "",
@@ -797,7 +874,7 @@ def main() -> None:
         "",
         _df_to_md(v1_yearly, int_cols={"Year", "Trades"}),
         "",
-        "![Equity & Drawdown IS/OOS](gold_m1_equity_is_oos.png)",
+        "![Equity & Drawdown Sub-Periods](gold_m1_equity_is_oos.png)",
         "",
         "## 2. Execution Frontier (Breakout Slippage & Cost Stress)",
         "",
@@ -805,33 +882,41 @@ def main() -> None:
         "",
         _df_to_md(frontier_df[frontier_df["Split"] == "Full"].reset_index(drop=True), int_cols={"Trades"}),
         "",
-        "### 2.2 In-Sample (`2016–2021`)",
+        "### 2.2 `2016–2021 Sub-Period`",
         "",
-        _df_to_md(frontier_df[frontier_df["Split"] == "IS"].reset_index(drop=True), int_cols={"Trades"}),
+        _df_to_md(frontier_df[frontier_df["Split"] == "2016-2021"].reset_index(drop=True), int_cols={"Trades"}),
         "",
-        "### 2.3 Out-of-Sample (`2022–2026`)",
+        "### 2.3 `2022–2026 Sub-Period*` (Not True OOS)",
         "",
-        _df_to_md(frontier_df[frontier_df["Split"] == "OOS"].reset_index(drop=True), int_cols={"Trades"}),
+        _df_to_md(frontier_df[frontier_df["Split"] == "2022-2026*"].reset_index(drop=True), int_cols={"Trades"}),
         "",
         "![Execution Slippage Frontier](gold_m1_slippage_frontier.png)",
         "",
-        "## 3. Narrow Plateau / Overfitting Check (`V1_M1_NoTP_All`, `1.0x` Full)",
+        "## 3. Separate `3×3` Plateau Checks (`1.0x` Real Ask, Full `2016–2026`)",
         "",
-        "### 3.1 Profit Factor Matrix (`Lookback × SL/Trail%`)",
+        "### 3.1 `V1_M1_NoTP_All` (Unfiltered M1 Core) — Profit Factor & Sharpe",
         "",
-        _matrix_to_md([f"{l}h" for l in lookbacks], [f"{p * 100:.2f}%" for p in pcts], pf_grid, "Lookback"),
+        _matrix_to_md([f"{l}h" for l in lookbacks], [f"{p * 100:.2f}%" for p in pcts], v1_pf_grid, "Lookback (PF)"),
         "",
-        "### 3.2 Sharpe Ratio Matrix (`Lookback × SL/Trail%`)",
+        _matrix_to_md([f"{l}h" for l in lookbacks], [f"{p * 100:.2f}%" for p in pcts], v1_sh_grid, "Lookback (Sharpe)"),
         "",
-        _matrix_to_md([f"{l}h" for l in lookbacks], [f"{p * 100:.2f}%" for p in pcts], sh_grid, "Lookback"),
+        _df_to_md(v1_plateau_df, int_cols={"Lookback_h", "Trades"}),
         "",
-        "### 3.3 Full 3×3 Grid Details",
+        "### 3.2 `V3_M1_NoTP_VolFilter_All` (Causal `H1 ATR(24) > 30d med` Active) — Profit Factor & Sharpe",
         "",
-        _df_to_md(plateau_df, int_cols={"Lookback_h", "Trades"}),
+        _matrix_to_md([f"{l}h" for l in lookbacks], [f"{p * 100:.2f}%" for p in pcts], v3_pf_grid, "Lookback (PF)"),
         "",
-        "## 4. Tail Risk & Prop-Firm Metrics (`1.0x` Full, 1,000 MC Iterations)",
+        _matrix_to_md([f"{l}h" for l in lookbacks], [f"{p * 100:.2f}%" for p in pcts], v3_sh_grid, "Lookback (Sharpe)"),
+        "",
+        _df_to_md(v3_plateau_df, int_cols={"Lookback_h", "Trades"}),
+        "",
+        "## 4. Tail Risk, Max Underwater & Block Bootstrap (`1.0x` Full, 1,000 Iters)",
         "",
         _df_to_md(tail_df, int_cols={"Max_Lose_Streak"}),
+        "",
+        "### 4.1 Monte Carlo Trade-Sequence Resampling: IID vs. Circular Block (`b=5`, `b=10`)",
+        "",
+        _df_to_md(mc_cmp_df),
         "",
     ]
 

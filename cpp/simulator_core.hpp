@@ -70,6 +70,7 @@ struct PackedTradeRecord {
 
 static_assert(sizeof(PackedTradeRecord) == 122, "PackedTradeRecord must match NumPy TRADE_DTYPE (122 bytes)");
 
+// Spread is already embedded in raw_entry/raw_exit (Long: Ask in, Bid out; Short: Bid in, Ask out).
 inline double record_trade(
     std::vector<TradeRecord>& trades,
     int64_t entry_idx,
@@ -80,7 +81,6 @@ inline double record_trade(
     int8_t exit_reason,
     double raw_entry,
     double raw_exit,
-    double spread_price,
     double slippage_price,
     double commission_rate,
     double swap_cost,
@@ -90,11 +90,11 @@ inline double record_trade(
     double eff_entry = 0.0;
     double eff_exit = 0.0;
     if (direction == 1) {
-        eff_entry = raw_entry + spread_price + slippage_price;
+        eff_entry = raw_entry + slippage_price;
         eff_exit = raw_exit - slippage_price;
     } else {
         eff_entry = raw_entry - slippage_price;
-        eff_exit = raw_exit + spread_price + slippage_price;
+        eff_exit = raw_exit + slippage_price;
     }
 
     const double ddir = static_cast<double>(direction);
@@ -126,10 +126,9 @@ inline double record_trade(
 }
 
 inline double unrealized_net_return(
-    double price,
+    double exit_side_price,
     int8_t direction,
     double raw_entry,
-    double spread_price,
     double slippage_price,
     double commission_rate,
     double swap_cost) noexcept
@@ -137,11 +136,11 @@ inline double unrealized_net_return(
     double eff_entry = 0.0;
     double eff_exit = 0.0;
     if (direction == 1) {
-        eff_entry = raw_entry + spread_price + slippage_price;
-        eff_exit = price - slippage_price;
+        eff_entry = raw_entry + slippage_price;
+        eff_exit = exit_side_price - slippage_price;
     } else {
         eff_entry = raw_entry - slippage_price;
-        eff_exit = price + spread_price + slippage_price;
+        eff_exit = exit_side_price + slippage_price;
     }
     const double commission_cost = commission_rate * raw_entry;
     return (static_cast<double>(direction) * (eff_exit - eff_entry) - commission_cost - swap_cost) / raw_entry;
@@ -161,6 +160,10 @@ struct SimInputs {
     const double* high = nullptr;
     const double* low = nullptr;
     const double* close = nullptr;
+    const double* ask_open = nullptr;
+    const double* ask_high = nullptr;
+    const double* ask_low = nullptr;
+    const double* ask_close = nullptr;
     const int32_t* server_date_id = nullptr;
     const int8_t* server_weekday = nullptr;
     const int8_t* action_type = nullptr;
@@ -174,7 +177,6 @@ struct SimInputs {
     const double* trail_offset_dist = nullptr;
     const int8_t* force_exit = nullptr;
     const int8_t* cancel_pending = nullptr;
-    double spread_price = 0.0;
     double slippage_price = 0.0;
     double commission_rate = 0.0;
     double swap_long_daily = 0.0;
@@ -191,7 +193,6 @@ inline SimOutput simulate_bars(const SimInputs& in) {
         return out;
     }
 
-    // Pre-count unique broker server dates for exact single-allocation daily MTM equity
     int64_t n_days = 1;
     for (int64_t i = 1; i < n; ++i) {
         if (in.server_date_id[i] != in.server_date_id[i - 1]) {
@@ -201,12 +202,10 @@ inline SimOutput simulate_bars(const SimInputs& in) {
 
     out.unique_dates.resize(static_cast<size_t>(n_days));
     out.daily_equity.assign(static_cast<size_t>(n_days), 1.0);
-    // Reserve typical capacity to avoid reallocations in the hot loop
     out.trades.reserve(static_cast<size_t>(std::min<int64_t>(std::max<int64_t>(n / 1000, 1024), 65536)));
 
     constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 
-    // Active position state
     int8_t pos_dir = 0;
     int64_t pos_entry_idx = 0;
     int64_t pos_entry_time = 0;
@@ -222,7 +221,6 @@ inline SimOutput simulate_bars(const SimInputs& in) {
     double mae = 0.0;
     double mfe = 0.0;
 
-    // Pending stop / OCO state
     bool has_buy_stop = false;
     double pend_buy_price = kNaN;
     double pend_buy_sl = kNaN;
@@ -234,7 +232,6 @@ inline SimOutput simulate_bars(const SimInputs& in) {
     double pend_trail_act = kNaN;
     double pend_trail_off = kNaN;
 
-    // Equity & bar-level MTM drawdown tracking
     double realized_eq = 1.0;
     double peak_eq = 1.0;
     double bar_max_dd = 0.0;
@@ -254,6 +251,10 @@ inline SimOutput simulate_bars(const SimInputs& in) {
     const double* __restrict high = in.high;
     const double* __restrict low = in.low;
     const double* __restrict close = in.close;
+    const double* __restrict a_open = in.ask_open;
+    const double* __restrict a_high = in.ask_high;
+    const double* __restrict a_low = in.ask_low;
+    const double* __restrict a_close = in.ask_close;
     const int32_t* __restrict s_date = in.server_date_id;
     const int8_t* __restrict s_wd = in.server_weekday;
     const int8_t* __restrict act_arr = in.action_type;
@@ -268,7 +269,6 @@ inline SimOutput simulate_bars(const SimInputs& in) {
     const int8_t* __restrict fx_arr = in.force_exit;
     const int8_t* __restrict cp_arr = in.cancel_pending;
 
-    const double spread_p = in.spread_price;
     const double slip_p = in.slippage_price;
     const double comm_r = in.commission_rate;
     const double swap_l = in.swap_long_daily;
@@ -297,14 +297,16 @@ inline SimOutput simulate_bars(const SimInputs& in) {
             has_sell_stop = false;
         }
 
-        // 2. Time-based forced exit (or optional stagnant timeout) at bar open
+        // 2. Time-based forced exit (or optional stagnant timeout) at executable side open
         bool should_time_exit = false;
+        double time_exit_px = 0.0;
         if (pos_dir != 0) {
+            time_exit_px = (pos_dir == 1) ? open_[i] : a_open[i];
             if (fx_arr[i] == 1) {
                 should_time_exit = true;
             } else if (stag_ns > 0 && !trail_active) {
                 if ((ts[i] - pos_entry_time) >= stag_ns) {
-                    if (static_cast<double>(pos_dir) * (open_[i] - raw_entry) <= 0.0) {
+                    if (static_cast<double>(pos_dir) * (time_exit_px - raw_entry) <= 0.0) {
                         should_time_exit = true;
                     }
                 }
@@ -314,17 +316,13 @@ inline SimOutput simulate_bars(const SimInputs& in) {
         if (should_time_exit) {
             const double net_ret = record_trade(
                 out.trades, pos_entry_idx, i, pos_entry_time, ts[i],
-                pos_dir, EXIT_TIME, raw_entry, open_[i],
-                spread_p, slip_p, comm_r, swap_cost, mae, mfe);
+                pos_dir, EXIT_TIME, raw_entry, time_exit_px,
+                slip_p, comm_r, swap_cost, mae, mfe);
             realized_eq = std::max(0.0, realized_eq * (1.0 + net_ret));
-            if (realized_eq > peak_eq) {
-                peak_eq = realized_eq;
-            }
+            if (realized_eq > peak_eq) peak_eq = realized_eq;
             if (peak_eq > 0.0) {
                 const double dd = (peak_eq - realized_eq) / peak_eq;
-                if (dd > bar_max_dd) {
-                    bar_max_dd = dd;
-                }
+                if (dd > bar_max_dd) bar_max_dd = dd;
             }
             pos_dir = 0;
             trail_active = false;
@@ -341,7 +339,7 @@ inline SimOutput simulate_bars(const SimInputs& in) {
                     pos_dir = 1;
                     pos_entry_idx = i;
                     pos_entry_time = ts[i];
-                    raw_entry = open_[i];
+                    raw_entry = a_open[i];
                     pos_sl = lsl_arr[i];
                     pos_tp = ltp_arr[i];
                     pos_trail_act = tact_arr[i];
@@ -400,14 +398,14 @@ inline SimOutput simulate_bars(const SimInputs& in) {
             }
         }
 
-        // 4. Pending Buy Stop / Sell Stop OCO fill check when flat
+        // 4. Pending Stop / OCO fills (Buy Stop on Ask, Sell Stop on Bid)
         if (pos_dir == 0 && (has_buy_stop || has_sell_stop)) {
-            const bool buy_hit = has_buy_stop && high[i] >= pend_buy_price;
+            const bool buy_hit = has_buy_stop && a_high[i] >= pend_buy_price;
             const bool sell_hit = has_sell_stop && low[i] <= pend_sell_price;
 
             int8_t fill_side = 0;
             if (buy_hit && sell_hit) {
-                double d_buy = pend_buy_price - open_[i];
+                double d_buy = pend_buy_price - a_open[i];
                 if (d_buy < 0.0) d_buy = 0.0;
                 double d_sell = open_[i] - pend_sell_price;
                 if (d_sell < 0.0) d_sell = 0.0;
@@ -422,7 +420,7 @@ inline SimOutput simulate_bars(const SimInputs& in) {
                 pos_dir = 1;
                 pos_entry_idx = i;
                 pos_entry_time = ts[i];
-                raw_entry = (open_[i] > pend_buy_price) ? open_[i] : pend_buy_price;
+                raw_entry = (a_open[i] > pend_buy_price) ? a_open[i] : pend_buy_price;
                 pos_sl = pend_buy_sl;
                 pos_tp = pend_buy_tp;
                 pos_trail_act = pend_trail_act;
@@ -459,6 +457,7 @@ inline SimOutput simulate_bars(const SimInputs& in) {
 
         // 5. Active position management (SL strictly BEFORE TP)
         if (pos_dir == 1) {
+            // Long exits, trailing, and MTM use Bid
             const double adv_ret = (low[i] - raw_entry) / raw_entry;
             const double fav_ret = (high[i] - raw_entry) / raw_entry;
             if (adv_ret < mae) mae = adv_ret;
@@ -482,7 +481,7 @@ inline SimOutput simulate_bars(const SimInputs& in) {
                 const double net_ret = record_trade(
                     out.trades, pos_entry_idx, i, pos_entry_time, ts[i],
                     1, exit_reason, raw_entry, raw_exit,
-                    spread_p, slip_p, comm_r, swap_cost, mae, mfe);
+                    slip_p, comm_r, swap_cost, mae, mfe);
                 realized_eq = std::max(0.0, realized_eq * (1.0 + net_ret));
                 if (realized_eq > peak_eq) peak_eq = realized_eq;
                 if (peak_eq > 0.0) {
@@ -494,16 +493,16 @@ inline SimOutput simulate_bars(const SimInputs& in) {
                 swap_cost = 0.0;
                 cur_day_eq = realized_eq;
             } else {
-                const double unr_adv = unrealized_net_return(low[i], 1, raw_entry, spread_p, slip_p, comm_r, swap_cost);
+                const double unr_adv = unrealized_net_return(low[i], 1, raw_entry, slip_p, comm_r, swap_cost);
                 const double eq_adv = std::max(0.0, realized_eq * (1.0 + unr_adv));
-                const double unr_fav = unrealized_net_return(high[i], 1, raw_entry, spread_p, slip_p, comm_r, swap_cost);
+                const double unr_fav = unrealized_net_return(high[i], 1, raw_entry, slip_p, comm_r, swap_cost);
                 const double eq_fav = std::max(0.0, realized_eq * (1.0 + unr_fav));
                 if (eq_fav > peak_eq) peak_eq = eq_fav;
                 if (peak_eq > 0.0) {
                     const double dd = (peak_eq - eq_adv) / peak_eq;
                     if (dd > bar_max_dd) bar_max_dd = dd;
                 }
-                const double unr_close = unrealized_net_return(close[i], 1, raw_entry, spread_p, slip_p, comm_r, swap_cost);
+                const double unr_close = unrealized_net_return(close[i], 1, raw_entry, slip_p, comm_r, swap_cost);
                 cur_day_eq = std::max(0.0, realized_eq * (1.0 + unr_close));
 
                 if (high[i] > pos_peak) pos_peak = high[i];
@@ -526,8 +525,9 @@ inline SimOutput simulate_bars(const SimInputs& in) {
                 }
             }
         } else if (pos_dir == -1) {
-            const double adv_ret = (raw_entry - high[i]) / raw_entry;
-            const double fav_ret = (raw_entry - low[i]) / raw_entry;
+            // Short exits, trailing, and MTM use Ask
+            const double adv_ret = (raw_entry - a_high[i]) / raw_entry;
+            const double fav_ret = (raw_entry - a_low[i]) / raw_entry;
             if (adv_ret < mae) mae = adv_ret;
             if (fav_ret > mfe) mfe = fav_ret;
 
@@ -535,12 +535,12 @@ inline SimOutput simulate_bars(const SimInputs& in) {
             int8_t exit_reason = 0;
             double raw_exit = 0.0;
 
-            if (!is_nan(pos_sl) && high[i] >= pos_sl) {
-                raw_exit = entered_via_stop ? pos_sl : ((open_[i] > pos_sl) ? open_[i] : pos_sl);
+            if (!is_nan(pos_sl) && a_high[i] >= pos_sl) {
+                raw_exit = entered_via_stop ? pos_sl : ((a_open[i] > pos_sl) ? a_open[i] : pos_sl);
                 exit_reason = trail_active ? EXIT_TRAILING_SL : EXIT_SL;
                 exited = true;
-            } else if (!is_nan(pos_tp) && low[i] <= pos_tp) {
-                raw_exit = entered_via_stop ? pos_tp : ((open_[i] < pos_tp) ? open_[i] : pos_tp);
+            } else if (!is_nan(pos_tp) && a_low[i] <= pos_tp) {
+                raw_exit = entered_via_stop ? pos_tp : ((a_open[i] < pos_tp) ? a_open[i] : pos_tp);
                 exit_reason = EXIT_TP;
                 exited = true;
             }
@@ -549,7 +549,7 @@ inline SimOutput simulate_bars(const SimInputs& in) {
                 const double net_ret = record_trade(
                     out.trades, pos_entry_idx, i, pos_entry_time, ts[i],
                     -1, exit_reason, raw_entry, raw_exit,
-                    spread_p, slip_p, comm_r, swap_cost, mae, mfe);
+                    slip_p, comm_r, swap_cost, mae, mfe);
                 realized_eq = std::max(0.0, realized_eq * (1.0 + net_ret));
                 if (realized_eq > peak_eq) peak_eq = realized_eq;
                 if (peak_eq > 0.0) {
@@ -561,19 +561,19 @@ inline SimOutput simulate_bars(const SimInputs& in) {
                 swap_cost = 0.0;
                 cur_day_eq = realized_eq;
             } else {
-                const double unr_adv = unrealized_net_return(high[i], -1, raw_entry, spread_p, slip_p, comm_r, swap_cost);
+                const double unr_adv = unrealized_net_return(a_high[i], -1, raw_entry, slip_p, comm_r, swap_cost);
                 const double eq_adv = std::max(0.0, realized_eq * (1.0 + unr_adv));
-                const double unr_fav = unrealized_net_return(low[i], -1, raw_entry, spread_p, slip_p, comm_r, swap_cost);
+                const double unr_fav = unrealized_net_return(a_low[i], -1, raw_entry, slip_p, comm_r, swap_cost);
                 const double eq_fav = std::max(0.0, realized_eq * (1.0 + unr_fav));
                 if (eq_fav > peak_eq) peak_eq = eq_fav;
                 if (peak_eq > 0.0) {
                     const double dd = (peak_eq - eq_adv) / peak_eq;
                     if (dd > bar_max_dd) bar_max_dd = dd;
                 }
-                const double unr_close = unrealized_net_return(close[i], -1, raw_entry, spread_p, slip_p, comm_r, swap_cost);
+                const double unr_close = unrealized_net_return(a_close[i], -1, raw_entry, slip_p, comm_r, swap_cost);
                 cur_day_eq = std::max(0.0, realized_eq * (1.0 + unr_close));
 
-                if (low[i] < pos_trough) pos_trough = low[i];
+                if (a_low[i] < pos_trough) pos_trough = a_low[i];
                 if (!is_nan(pos_trail_act) && pos_trail_act > 0.0) {
                     if ((raw_entry - pos_trough) >= pos_trail_act) {
                         trail_active = true;
@@ -599,13 +599,14 @@ inline SimOutput simulate_bars(const SimInputs& in) {
 
     d_eq[day_idx] = cur_day_eq;
 
-    // Close any open position at final bar close
+    // Close any open position at final bar close (Bid for Long, Ask for Short)
     if (pos_dir != 0) {
         const int64_t last_i = n - 1;
+        const double final_exit = (pos_dir == 1) ? close[last_i] : a_close[last_i];
         const double net_ret = record_trade(
             out.trades, pos_entry_idx, last_i, pos_entry_time, ts[last_i],
-            pos_dir, EXIT_EOD, raw_entry, close[last_i],
-            spread_p, slip_p, comm_r, swap_cost, mae, mfe);
+            pos_dir, EXIT_EOD, raw_entry, final_exit,
+            slip_p, comm_r, swap_cost, mae, mfe);
         realized_eq = std::max(0.0, realized_eq * (1.0 + net_ret));
         if (realized_eq > peak_eq) peak_eq = realized_eq;
         if (peak_eq > 0.0) {

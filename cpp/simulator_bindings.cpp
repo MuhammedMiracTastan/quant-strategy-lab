@@ -71,6 +71,10 @@ py::tuple run_impl(
     const ArrF64& high,
     const ArrF64& low,
     const ArrF64& close,
+    const ArrF64& ask_open,
+    const ArrF64& ask_high,
+    const ArrF64& ask_low,
+    const ArrF64& ask_close,
     const ArrI32& server_date_id,
     const ArrI8& server_weekday,
     const ArrI8& action_type,
@@ -84,7 +88,6 @@ py::tuple run_impl(
     const ArrF64& trail_offset_dist,
     const ArrI8& force_exit,
     const ArrI8& cancel_pending,
-    double spread_price,
     double slippage_price,
     double commission_rate,
     double swap_long_daily,
@@ -100,6 +103,10 @@ py::tuple run_impl(
     check_len(high.request(), n, "high");
     check_len(low.request(), n, "low");
     check_len(close.request(), n, "close");
+    check_len(ask_open.request(), n, "ask_open");
+    check_len(ask_high.request(), n, "ask_high");
+    check_len(ask_low.request(), n, "ask_low");
+    check_len(ask_close.request(), n, "ask_close");
     check_len(server_date_id.request(), n, "server_date_id");
     check_len(server_weekday.request(), n, "server_weekday");
     check_len(action_type.request(), n, "action_type");
@@ -121,6 +128,10 @@ py::tuple run_impl(
     in.high = high.data();
     in.low = low.data();
     in.close = close.data();
+    in.ask_open = ask_open.data();
+    in.ask_high = ask_high.data();
+    in.ask_low = ask_low.data();
+    in.ask_close = ask_close.data();
     in.server_date_id = server_date_id.data();
     in.server_weekday = server_weekday.data();
     in.action_type = action_type.data();
@@ -134,7 +145,6 @@ py::tuple run_impl(
     in.trail_offset_dist = trail_offset_dist.data();
     in.force_exit = force_exit.data();
     in.cancel_pending = cancel_pending.data();
-    in.spread_price = spread_price;
     in.slippage_price = slippage_price;
     in.commission_rate = commission_rate;
     in.swap_long_daily = swap_long_daily;
@@ -166,7 +176,7 @@ std::string compiler_info() {
 }  // namespace
 
 PYBIND11_MODULE(_cpp_simulator, m) {
-    m.doc() = "C++20 zero-copy M1 backtest simulation kernel (pybind11).";
+    m.doc() = "C++20 zero-copy Bid/Ask M1 backtest simulation kernel (pybind11).";
 
     PYBIND11_NUMPY_DTYPE(
         PackedTradeRecord,
@@ -195,6 +205,10 @@ PYBIND11_MODULE(_cpp_simulator, m) {
            const ArrF64& high,
            const ArrF64& low,
            const ArrF64& close,
+           const ArrF64& ask_open,
+           const ArrF64& ask_high,
+           const ArrF64& ask_low,
+           const ArrF64& ask_close,
            const ArrI32& server_date_id,
            const ArrI8& server_weekday,
            const ArrI8& action_type,
@@ -208,7 +222,6 @@ PYBIND11_MODULE(_cpp_simulator, m) {
            const ArrF64& trail_offset_dist,
            const ArrI8& force_exit,
            const ArrI8& cancel_pending,
-           double spread_price,
            double slippage_price,
            double commission_rate,
            double swap_long_daily,
@@ -216,21 +229,22 @@ PYBIND11_MODULE(_cpp_simulator, m) {
            int swap_3x_weekday) {
             return run_impl(
                 timestamps_ns, open_, high, low, close,
+                ask_open, ask_high, ask_low, ask_close,
                 server_date_id, server_weekday, action_type,
                 buy_stop_price, sell_stop_price,
                 long_sl_price, long_tp_price, short_sl_price, short_tp_price,
                 trail_activation_dist, trail_offset_dist,
                 force_exit, cancel_pending,
-                spread_price, slippage_price, commission_rate,
+                slippage_price, commission_rate,
                 swap_long_daily, swap_short_daily, swap_3x_weekday,
                 false, 0);
         },
-        "Run conservative M1 event-driven simulation on contiguous NumPy arrays.");
+        "Run conservative Bid/Ask M1 event-driven simulation on contiguous NumPy arrays.");
 
     m.def(
         "simulate_extended_core",
         &run_impl,
-        "Run extended M1 simulation supporting be_lock_only and stagnant_timeout_ns.");
+        "Run extended Bid/Ask M1 simulation supporting be_lock_only and stagnant_timeout_ns.");
 
     m.def("compiler_info", &compiler_info, "Return C++ compiler version and optimization flags.");
 }

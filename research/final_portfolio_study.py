@@ -2,7 +2,8 @@
 
 Compares:
   1. DAX 40 Turnaround Tuesday catastrophic stop variants (NoSL, 3%, 4%, 5%, 2xATR14)
-     across IS (2016-2021), OOS (2022-2026), Full (2016-2026), and cost stress (1x/1.5x/2x).
+     across 2016-2021 Sub-Period, 2022-2026 Sub-Period* (not true OOS), Full (2016-2026),
+     and cost stress (1x/1.5x/2x).
   2. Final 2-Sleeve portfolios (DAX + Gold V3: Equal Weight, Bounded 20-80% Rolling 60d RP,
      VolTarget 10%, Capped-SL Rolling RP) vs Baseline 3-Sleeve RP (DAX + Gold H1 + USDJPY).
 
@@ -30,14 +31,29 @@ import pandas as pd
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from analytics.metrics import PerformanceMetrics, compute_drawdown_series, compute_metrics
-from analytics.robustness import run_monte_carlo_bootstrap
+from analytics.metrics import (
+    PerformanceMetrics,
+    compute_drawdown_series,
+    compute_metrics,
+    format_underwater_days,
+)
+from analytics.multiple_testing import (
+    N_FAMILY_DAX,
+    N_FAMILY_GOLD,
+    N_FAMILY_USDJPY,
+    N_REPO_TOTAL,
+    bonferroni_adjust,
+    build_variant_inventory_df,
+    classify_bonferroni_verdict,
+)
+from analytics.robustness import run_monte_carlo_block_bootstrap, run_monte_carlo_bootstrap
 from data.loader import dataframe_to_arrays, load_m1_parquet
 from engine.costs import get_cost_spec
 from engine.simulator import (
     ACTION_MARKET_LONG,
     SimulationResult,
     _unrealized_net_return,
+    build_effective_ask_arrays,
     run_simulation,
 )
 from engine.timezone import DEFAULT_SERVER_TZ, ServerTimeArrays, utc_ns_to_server_components
@@ -70,6 +86,8 @@ def compute_daily_intraday_low_returns_core(
     high: np.ndarray,
     low: np.ndarray,
     close: np.ndarray,
+    ask_high: np.ndarray,
+    ask_close: np.ndarray,
     server_date_id: np.ndarray,
     server_weekday: np.ndarray,
     trade_entry_idx: np.ndarray,
@@ -77,16 +95,16 @@ def compute_daily_intraday_low_returns_core(
     trade_direction: np.ndarray,
     trade_raw_entry: np.ndarray,
     trade_net_return: np.ndarray,
-    spread_price: float,
     slippage_price: float,
     commission_rate: float,
     swap_long_daily: float,
     swap_short_daily: float,
     swap_3x_weekday: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return ``(unique_dates, day_intraday_low_return)`` using exact bar-level MTM.
+    """Return ``(unique_dates, day_intraday_low_return)`` using executable Bid/Ask MTM.
 
-    ``day_intraday_low_return[d] = min_eq_during_day_d / day_start_eq - 1.0`` (<= 0).
+    Long adverse = Bid low, EOD = Bid close; Short adverse = Ask high, EOD = Ask close.
+    Spread is already embedded in Bid/Ask prices and never deducted a second time.
     """
     n = high.shape[0]
     n_tr = trade_entry_idx.shape[0]
@@ -155,16 +173,17 @@ def compute_daily_intraday_low_returns_core(
                 swap_cost = 0.0
                 t_idx += 1
             else:
-                adv_px = low[i] if d == 1 else high[i]
+                adv_px = low[i] if d == 1 else ask_high[i]
                 unr_adv = _unrealized_net_return(
-                    adv_px, d, re, spread_price, slippage_price, commission_rate, swap_cost
+                    adv_px, d, re, slippage_price, commission_rate, swap_cost
                 )
                 eq_adv = max(0.0, realized_eq * (1.0 + unr_adv))
                 if eq_adv < day_min_eq:
                     day_min_eq = eq_adv
 
+                eod_px = close[i] if d == 1 else ask_close[i]
                 unr_close = _unrealized_net_return(
-                    close[i], d, re, spread_price, slippage_price, commission_rate, swap_cost
+                    eod_px, d, re, slippage_price, commission_rate, swap_cost
                 )
                 prev_eq_eod = max(0.0, realized_eq * (1.0 + unr_close))
         else:
@@ -185,14 +204,18 @@ def get_daily_intraday_low_series(
     cost_multiplier: float = 1.0,
 ) -> pd.Series:
     """Wrapper returning a DateTimeIndex-aligned Series of worst intraday MTM returns."""
-    spread_price, slippage_price, comm_rate, swap_l, swap_s, swap_3x = (
+    base_spread_price = float(cost_spec.spread_pts * cost_spec.point_size)
+    _, slippage_price, comm_rate, swap_l, swap_s, swap_3x = (
         cost_spec.to_kernel_params(cost_multiplier)
     )
+    _, ask_h, _, ask_c = build_effective_ask_arrays(arrays, base_spread_price, cost_multiplier)
     tr = sim.trades
     u_dates, low_rets = compute_daily_intraday_low_returns_core(
         arrays["high"],
         arrays["low"],
         arrays["close"],
+        ask_h,
+        ask_c,
         server_time.server_date_id,
         server_time.weekday,
         np.ascontiguousarray(tr["entry_idx"], dtype=np.int64) if len(tr) else np.empty(0, dtype=np.int64),
@@ -200,7 +223,6 @@ def get_daily_intraday_low_series(
         np.ascontiguousarray(tr["direction"], dtype=np.int8) if len(tr) else np.empty(0, dtype=np.int8),
         np.ascontiguousarray(tr["raw_entry_price"], dtype=np.float64) if len(tr) else np.empty(0, dtype=np.float64),
         np.ascontiguousarray(tr["net_return"], dtype=np.float64) if len(tr) else np.empty(0, dtype=np.float64),
-        spread_price,
         slippage_price,
         comm_rate,
         swap_l,
@@ -484,6 +506,7 @@ def _portfolio_row(pb: PortfolioBundle) -> dict:
         if (m.dd_recovered and m.max_dd_recovery_days is not None)
         else f">{m.max_dd_recovery_days}d (unrec)"
     )
+    uw = format_underwater_days(m.max_underwater_days, m.max_underwater_unrecovered)
     return {
         "Portfolio": pb.name,
         "Split": pb.split,
@@ -495,6 +518,7 @@ def _portfolio_row(pb: PortfolioBundle) -> dict:
         "Realized_DD%": m.daily_max_drawdown * 100.0,
         "Bar_MTM_DD%": pb.bar_mtm_dd * 100.0,
         "Recovery_Days": rec,
+        "Max_UW": uw,
         "Worst_Day_MTM%": pb.worst_day_mtm * 100.0,
         "CVaR_5%": pb.cvar_5_daily * 100.0,
         "Prof_Years": pb.prof_years,
@@ -626,7 +650,7 @@ def _plot_final_portfolio_equity_dd(
 
     split_naive = split_ts.tz_convert(None)
     for ax in (ax1, ax2):
-        ax.axvline(split_naive, color="black", linestyle="--", linewidth=1.2, alpha=0.8)
+        ax.axvline(split_naive, color="black", linestyle="--", linewidth=1.2, alpha=0.8, label="2022-01-01 Split (Not True OOS)")
         ax.grid(True, alpha=0.28)
 
     ax1.axhline(1.0, color="gray", linestyle=":", linewidth=0.8)
@@ -732,13 +756,14 @@ def main() -> None:
     }
 
     dax_rows = []
+    dax_mc_rows = []
     dax_sims_by_split: dict[tuple[str, str], SimulationResult] = {}
     dax_lows_by_split: dict[tuple[str, str], pd.Series] = {}
 
     for vname, sig in dax_variants.items():
         for sp_lbl, s_i, e_i in [
-            ("IS (2016-2021)", 0, dax_split),
-            ("OOS (2022-2026)", dax_split, dax_n),
+            ("2016-2021 Sub-Period", 0, dax_split),
+            ("2022-2026 Sub-Period*", dax_split, dax_n),
             ("Full (2016-2026)", 0, dax_n),
         ]:
             a_s, st_s, sg_s = slice_inputs(dax_arr, dax_st, sig, s_i, e_i)
@@ -748,14 +773,17 @@ def main() -> None:
             worst_day_mtm = float(low_s.min()) if not low_s.empty else 0.0
             rets = np.asarray(sim.trades["net_return"], dtype=np.float64)
             worst_tr = float(rets.min() * 100.0) if rets.size > 0 else 0.0
-            mc = run_monte_carlo_bootstrap(rets, n_iterations=1000, seed=42)
+            mc = run_monte_carlo_bootstrap(rets, n_iterations=1000, seed=42, block_size=1)
             rec = (
                 f"{m.max_dd_recovery_days}d"
                 if (m.dd_recovered and m.max_dd_recovery_days is not None)
                 else f">{m.max_dd_recovery_days}d (unrec)"
             )
+            uw = format_underwater_days(m.max_underwater_days, m.max_underwater_unrecovered)
             dax_sims_by_split[(vname, sp_lbl)] = sim
             dax_lows_by_split[(vname, sp_lbl)] = low_s
+            p_bf = bonferroni_adjust(m.p_value, N_FAMILY_DAX) if sp_lbl == "Full (2016-2026)" else float("nan")
+            p_br = bonferroni_adjust(m.p_value, N_REPO_TOTAL) if sp_lbl == "Full (2016-2026)" else float("nan")
             dax_rows.append(
                 {
                     "Variant": vname,
@@ -774,12 +802,31 @@ def main() -> None:
                     "CVaR_5%": m.cvar_5 * 100.0,
                     "Worst_Day_MTM%": worst_day_mtm * 100.0,
                     "Recovery_Days": rec,
+                    "Max_UW": uw,
                     "MC_P95_DD%": mc.p95_worst_dd * 100.0,
                     "t_stat": m.t_stat,
-                    "p_val": m.p_value,
+                    "p_raw": m.p_value,
+                    "p_bonf_fam": f"{p_bf:.4f}" if np.isfinite(p_bf) else "-",
+                    "p_bonf_repo": f"{p_br:.4f}" if np.isfinite(p_br) else "-",
                 }
             )
+            if sp_lbl == "Full (2016-2026)":
+                mc_b5 = run_monte_carlo_block_bootstrap(rets, block_size=5, n_iterations=1000, seed=42)
+                mc_b10 = run_monte_carlo_block_bootstrap(rets, block_size=10, n_iterations=1000, seed=42)
+                dax_mc_rows.append(
+                    {
+                        "Variant": vname,
+                        "Observed_DD%": mc.observed_max_dd * 100.0,
+                        "IID_P95%": mc.p95_worst_dd * 100.0,
+                        "IID_MedRet%": mc.median_total_return * 100.0,
+                        "Blk5_P95%": mc_b5.p95_worst_dd * 100.0,
+                        "Blk5_MedRet%": mc_b5.median_total_return * 100.0,
+                        "Blk10_P95%": mc_b10.p95_worst_dd * 100.0,
+                        "Blk10_MedRet%": mc_b10.median_total_return * 100.0,
+                    }
+                )
     dax_df = pd.DataFrame(dax_rows)
+    dax_mc_df = pd.DataFrame(dax_mc_rows)
     dax_full_df = dax_df[dax_df["Split"] == "Full (2016-2026)"].reset_index(drop=True)
 
     # Select best catastrophic stop deterministically: highest Full Calmar among stop variants
@@ -800,8 +847,8 @@ def main() -> None:
         sig = dax_variants[vname]
         for sp_lbl, s_i, e_i in [
             ("Full", 0, dax_n),
-            ("IS", 0, dax_split),
-            ("OOS", dax_split, dax_n),
+            ("2016-2021", 0, dax_split),
+            ("2022-2026*", dax_split, dax_n),
         ]:
             a_s, st_s, sg_s = slice_inputs(dax_arr, dax_st, sig, s_i, e_i)
             for cm in [1.0, 1.5, 2.0]:
@@ -843,9 +890,16 @@ def main() -> None:
     jpy_sims: dict[str, SimulationResult] = {}
     jpy_lows: dict[str, pd.Series] = {}
 
+    from research.gold_deep_dive import build_m1_breakout_signals
+
+    sig_gold_v1 = build_m1_breakout_signals(
+        gold_arr, h1_gold, sl_pct=0.005, tp_pct=None, trail_act_pct=0.005, trail_off_pct=0.005
+    )
+    sim_gold_v1_full = run_simulation(gold_arr, gold_st, sig_gold_v1, cost_gold, 1.0)
+
     for sp_lbl, g_s, g_e, j_s, j_e in [
-        ("IS (2016-2021)", 0, gold_split, 0, jpy_split),
-        ("OOS (2022-2026)", gold_split, gold_n, jpy_split, jpy_n),
+        ("2016-2021 Sub-Period", 0, gold_split, 0, jpy_split),
+        ("2022-2026 Sub-Period*", gold_split, gold_n, jpy_split, jpy_n),
         ("Full (2016-2026)", 0, gold_n, 0, jpy_n),
     ]:
         ag, stg, sgv3 = slice_inputs(gold_arr, gold_st, sig_gold_v3, g_s, g_e)
@@ -866,7 +920,7 @@ def main() -> None:
     port_rows = []
     full_port_bundles: dict[str, PortfolioBundle] = {}
 
-    for sp_lbl in ["IS (2016-2021)", "OOS (2022-2026)", "Full (2016-2026)"]:
+    for sp_lbl in ["2016-2021 Sub-Period", "2022-2026 Sub-Period*", "Full (2016-2026)"]:
         r_dax_no = dax_sims_by_split[("DAX_NoSL", sp_lbl)].daily_returns
         l_dax_no = dax_lows_by_split[("DAX_NoSL", sp_lbl)]
         r_dax_sl = dax_sims_by_split[(best_sl_name, sp_lbl)].daily_returns
@@ -929,7 +983,7 @@ def main() -> None:
 
     port_df = pd.DataFrame(port_rows)
 
-    # Correlations (Full, IS, OOS, 2020 COVID, 2022 Bear/Rates)
+    # Correlations (Full, 2016-2021, 2022-2026*, 2020 COVID, 2022 Bear/Rates)
     dax_no_full_r = dax_sims_by_split[("DAX_NoSL", "Full (2016-2026)")].daily_returns
     dax_sl_full_r = dax_sims_by_split[(best_sl_name, "Full (2016-2026)")].daily_returns
     gv3_full_r = gold_v3_sims["Full (2016-2026)"].daily_returns
@@ -937,8 +991,8 @@ def main() -> None:
     corr_rows = []
     for p_lbl, mask_fn in [
         ("Full (2016-2026)", lambda idx: np.ones(len(idx), dtype=bool)),
-        ("IS (2016-2021)", lambda idx: idx.year <= 2021),
-        ("OOS (2022-2026)", lambda idx: idx.year >= 2022),
+        ("2016-2021 Sub-Period", lambda idx: idx.year <= 2021),
+        ("2022-2026 Sub-Period*", lambda idx: idx.year >= 2022),
         ("Crisis 2020 (COVID)", lambda idx: idx.year == 2020),
         ("Crisis 2022 (Bear/Rates)", lambda idx: idx.year == 2022),
     ]:
@@ -961,6 +1015,62 @@ def main() -> None:
     yr_capped = _yearly_portfolio_table(
         full_port_bundles["Final_2Sleeve_CappedSL_RP"], dax_sl_full_r, gv3_full_r, "DAX", "Gold_V3"
     )
+
+    # Multiple-testing summary across all 6 headline strategies
+    mt_specs = [
+        ("DAX_NoSL", N_FAMILY_DAX, dax_sims_by_split[("DAX_NoSL", "Full (2016-2026)")]),
+        (best_sl_name, N_FAMILY_DAX, dax_sims_by_split[(best_sl_name, "Full (2016-2026)")]),
+        ("Gold_Baseline_H1", N_FAMILY_GOLD, gold_h1_sims["Full (2016-2026)"]),
+        ("Gold_V1_M1_NoTP", N_FAMILY_GOLD, sim_gold_v1_full),
+        ("Gold_V3_M1_VolFilter", N_FAMILY_GOLD, gold_v3_sims["Full (2016-2026)"]),
+        ("USDJPY_DRB_OCO_6h", N_FAMILY_USDJPY, jpy_sims["Full (2016-2026)"]),
+    ]
+    mt_rows = []
+    for label, n_fam, sim in mt_specs:
+        m = compute_metrics(sim.trades, sim.daily_returns, bar_max_drawdown=sim.bar_max_drawdown)
+        p_bf = bonferroni_adjust(m.p_value, n_fam)
+        p_br = bonferroni_adjust(m.p_value, N_REPO_TOTAL)
+        mt_rows.append(
+            {
+                "Strategy": label,
+                "Trades": m.total_trades,
+                "PF": m.profit_factor,
+                "Max_UW": format_underwater_days(m.max_underwater_days, m.max_underwater_unrecovered),
+                "t_stat": m.t_stat,
+                "p_raw": f"{m.p_value:.4f}",
+                "N_family": n_fam,
+                "p_bonf_family": f"{p_bf:.4f}",
+                "N_repo": N_REPO_TOTAL,
+                "p_bonf_repo": f"{p_br:.4f}",
+                "Statistical_Classification": classify_bonferroni_verdict(m.p_value, p_bf, p_br),
+            }
+        )
+    mt_df = pd.DataFrame(mt_rows)
+
+    # Portfolio Daily-Return Monte Carlo (IID vs Circular Block b=5, b=20)
+    port_mc_rows = []
+    for pname in (
+        "Baseline_3Sleeve_RP_1x",
+        "Final_2Sleeve_RollingRP",
+        "Final_2Sleeve_CappedSL_RP",
+        "Final_2Sleeve_RollingRP_VT10",
+    ):
+        pb = full_port_bundles[pname]
+        drets = pb.daily_returns.to_numpy(dtype=np.float64)
+        for lbl, bs in (("IID (b=1)", 1), ("Block (b=5)", 5), ("Block (b=20)", 20)):
+            mr = run_monte_carlo_bootstrap(drets, n_iterations=1000, seed=42, block_size=bs)
+            port_mc_rows.append(
+                {
+                    "Portfolio": pname,
+                    "Resampling": lbl,
+                    "Observed_DD%": mr.observed_max_dd * 100.0,
+                    "Median_DD%": mr.median_dd * 100.0,
+                    "P95_DD%": mr.p95_worst_dd * 100.0,
+                    "Median_Ret%": mr.median_total_return * 100.0,
+                    "Prob_Loss%": mr.prob_loss * 100.0,
+                }
+            )
+    port_mc_df = pd.DataFrame(port_mc_rows)
 
     # ------------------------------------------------------------------
     # Write Charts & Markdown Report
@@ -992,24 +1102,37 @@ def main() -> None:
         f"- **Gold (`XAUUSD`):** `{gold_n:,}` M1 bars (`{gold_range}`)",
         f"- **USD/JPY (`USDJPY`):** `{jpy_n:,}` M1 bars (`{jpy_range}`)",
         f"- **Broker Server TZ:** `{DEFAULT_SERVER_TZ}` (EET/EEST, DST-aware)",
-        f"- **Execution Rules:** Zero look-ahead (`shift(1)` verified for `DAX_SL_2xATR14` & `Gold V3`), conservative intra-bar SL-before-TP.",
+        f"- **Execution Rules:** Real Dukascopy Bid/Ask fills, zero look-ahead (`shift(1)` checked for `DAX_SL_2xATR14` & `Gold V3`), conservative intra-bar SL-before-TP.",
+        f"- **Sub-Period Note:** `2022–2026 Sub-Period*` is **NOT a true out-of-sample holdout** — `Gold V3` rules and `DAX` catastrophic stop selection were evaluated across the full 2016–2026 dataset.",
         f"- **Selected DAX Catastrophic Stop (`DAX_BestSL`):** **`{best_sl_name}`** (highest Full Calmar among stop variants improving both `Bar_MTM_DD%` and `Worst_Trade%` vs `DAX_NoSL`).",
         "",
         "## Executive Portfolio Decision",
         "",
-        f"- **Baseline 3-Sleeve (`DAX + Gold H1 + USDJPY`, 1x RP):** Ret `{pbase.metrics.total_return * 100:.2f}%`, Sharpe `{pbase.metrics.sharpe:.2f}`, Calmar `{pbase.metrics.calmar:.2f}`, Bar MTM DD `{pbase.bar_mtm_dd * 100:.2f}%`, Prof Years `{pbase.prof_years}`.",
-        f"- **Final 2-Sleeve (`DAX_NoSL + Gold V3`, Bounded 20–80% 60d RP, 1x):** Ret **`{prp.metrics.total_return * 100:.2f}%`**, Sharpe **`{prp.metrics.sharpe:.2f}`**, Calmar **`{prp.metrics.calmar:.2f}`**, Bar MTM DD **`{prp.bar_mtm_dd * 100:.2f}%`**, Prof Years **`{prp.prof_years}`**.",
-        f"- **Final 2-Sleeve Capped SL (`{best_sl_name} + Gold V3`, Bounded 20–80% 60d RP, 1x):** Ret **`{pcapped.metrics.total_return * 100:.2f}%`**, Sharpe **`{pcapped.metrics.sharpe:.2f}`**, Calmar **`{pcapped.metrics.calmar:.2f}`**, Bar MTM DD **`{pcapped.bar_mtm_dd * 100:.2f}%`**, Prof Years **`{pcapped.prof_years}`**.",
+        f"- **Baseline 3-Sleeve (`DAX + Gold H1 + USDJPY`, 1x RP):** Ret `{pbase.metrics.total_return * 100:.2f}%`, Sharpe `{pbase.metrics.sharpe:.2f}`, Calmar `{pbase.metrics.calmar:.2f}`, Bar MTM DD `{pbase.bar_mtm_dd * 100:.2f}%`, Max UW `{format_underwater_days(pbase.metrics.max_underwater_days, pbase.metrics.max_underwater_unrecovered)}`, Prof Years `{pbase.prof_years}`.",
+        f"- **Final 2-Sleeve (`DAX_NoSL + Gold V3`, Bounded 20–80% 60d RP, 1x):** Ret **`{prp.metrics.total_return * 100:.2f}%`**, Sharpe **`{prp.metrics.sharpe:.2f}`**, Calmar **`{prp.metrics.calmar:.2f}`**, Bar MTM DD **`{prp.bar_mtm_dd * 100:.2f}%`**, Max UW `{format_underwater_days(prp.metrics.max_underwater_days, prp.metrics.max_underwater_unrecovered)}`, Prof Years **`{prp.prof_years}`**.",
+        f"- **Final 2-Sleeve Capped SL (`{best_sl_name} + Gold V3`, Bounded 20–80% 60d RP, 1x):** Ret **`{pcapped.metrics.total_return * 100:.2f}%`**, Sharpe **`{pcapped.metrics.sharpe:.2f}`**, Calmar **`{pcapped.metrics.calmar:.2f}`**, Bar MTM DD **`{pcapped.bar_mtm_dd * 100:.2f}%`**, Max UW `{format_underwater_days(pcapped.metrics.max_underwater_days, pcapped.metrics.max_underwater_unrecovered)}`, Prof Years **`{pcapped.prof_years}`**.",
+        "",
+        "## 0. Multiple-Testing & Bonferroni Summary (Full `2016–2026`, `1.0x` Real Ask)",
+        "",
+        _df_to_md(mt_df, int_cols={"Trades", "N_family", "N_repo"}),
+        "",
+        "### Variant Inventory",
+        "",
+        _df_to_md(build_variant_inventory_df(), int_cols={"Structural", "Param_Grid", "N_Total"}),
         "",
         "## 1. DAX 40 (`Turnaround Tuesday`) Tail-Risk & Catastrophic Stop Audit",
         "",
-        "### 1.1 IS / OOS / Full Comparison (`1.0x` Cost)",
+        "### 1.1 Sub-Period (`2016–2021`, `2022–2026*`) & Full Comparison (`1.0x` Cost)",
         "",
         _df_to_md(dax_df, int_cols={"Trades"}),
         "",
         "### 1.2 Cost Stress (`1.0x`, `1.5x`, `2.0x`): `DAX_NoSL` vs. `" + best_sl_name + "`",
         "",
         _df_to_md(dax_stress_df, int_cols={"Trades"}),
+        "",
+        "### 1.3 DAX Trade-Sequence Monte Carlo: IID vs. Circular Block (`b=5`, `b=10`)",
+        "",
+        _df_to_md(dax_mc_df),
         "",
         "![DAX Tail-Risk & Stop Comparison](dax_tail_risk_sl.png)",
         "",
@@ -1023,13 +1146,13 @@ def main() -> None:
         "",
         _df_to_md(port_df[port_df["Split"] == "Full (2016-2026)"].reset_index(drop=True)),
         "",
-        "### 2.3 Portfolio KPIs — In-Sample (`2016–2021`, `1.0x` Cost)",
+        "### 2.3 Portfolio KPIs — `2016–2021 Sub-Period` (`1.0x` Cost)",
         "",
-        _df_to_md(port_df[port_df["Split"] == "IS (2016-2021)"].reset_index(drop=True)),
+        _df_to_md(port_df[port_df["Split"] == "2016-2021 Sub-Period"].reset_index(drop=True)),
         "",
-        "### 2.4 Portfolio KPIs — Out-of-Sample (`2022–2026`, `1.0x` Cost)",
+        "### 2.4 Portfolio KPIs — `2022–2026 Sub-Period*` (`1.0x` Cost, Not True OOS)",
         "",
-        _df_to_md(port_df[port_df["Split"] == "OOS (2022-2026)"].reset_index(drop=True)),
+        _df_to_md(port_df[port_df["Split"] == "2022-2026 Sub-Period*"].reset_index(drop=True)),
         "",
         "![Final Portfolio Equity & Drawdown](final_portfolio_equity_dd.png)",
         "",
@@ -1040,6 +1163,10 @@ def main() -> None:
         f"### 2.6 Yearly Performance: `Final_2Sleeve_CappedSL_RP` (`{best_sl_name} + Gold V3`, 1x)",
         "",
         _df_to_md(yr_capped, int_cols={"Year"}),
+        "",
+        "### 2.7 Portfolio Daily-Return Monte Carlo: IID vs. Circular Block (`b=5`, `b=20`)",
+        "",
+        _df_to_md(port_mc_df),
         "",
         "![Final Portfolio Yearly Returns](final_portfolio_yearly.png)",
         "",

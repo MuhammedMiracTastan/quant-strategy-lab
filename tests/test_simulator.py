@@ -181,8 +181,12 @@ def test_cost_multipliers_and_wednesday_3x_swap() -> None:
     r1 = run_simulation(arrays, st, sig, spec, cost_multiplier=1.0)
     r2 = run_simulation(arrays, st, sig, spec, cost_multiplier=2.0)
 
-    # Expected 1x cost on flat 100.0 price: spread 0.10 + slip 0.10 + comm 0.10 + swap 0.60 = 0.90 (-0.9%)
+    # Exact Bid/Ask fill accounting on flat Bid=100.00:
+    # 1x: Long enters Ask=100.10, exits Bid=100.00; slip=0.05/side, comm=0.001*100.10, swap=0.002*3*100.10
+    # 2x: Long enters Ask=100.20, exits Bid=100.00; slip=0.10/side, comm=0.002*100.20, swap=0.004*3*100.20
     assert np.isclose(r0.trades[0]["net_return"], 0.0, atol=1e-12)
-    assert np.isclose(r1.trades[0]["swap_cost"], 0.60, atol=1e-12)
-    assert np.isclose(r1.trades[0]["net_return"], -0.009, atol=1e-12)
-    assert np.isclose(r2.trades[0]["net_return"], -0.018, atol=1e-12)
+    assert np.isclose(r1.trades[0]["raw_entry_price"], 100.10, atol=1e-12)
+    assert np.isclose(r1.trades[0]["swap_cost"], 0.002 * 3.0 * 100.10, atol=1e-12)
+    assert np.isclose(r1.trades[0]["net_return"], (-0.10 - 0.10 - 0.001 * 100.10 - 0.002 * 3.0 * 100.10) / 100.10, atol=1e-12)
+    assert np.isclose(r2.trades[0]["raw_entry_price"], 100.20, atol=1e-12)
+    assert np.isclose(r2.trades[0]["net_return"], (-0.20 - 0.20 - 0.002 * 100.20 - 0.004 * 3.0 * 100.20) / 100.20, atol=1e-12)
