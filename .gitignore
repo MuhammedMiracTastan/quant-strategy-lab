@@ -1,0 +1,26 @@
+# Ignore downloaded market data and cache artifacts while keeping code tracked
+data/*
+!data/__init__.py
+!data/loader.py
+!data/fetch_dukascopy.py
+data/parquet/
+data/raw_monthly/
+
+# Keep generated showcase reports and PNG charts tracked for GitHub README rendering
+reports/*
+!reports/*.md
+!reports/*.png
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
