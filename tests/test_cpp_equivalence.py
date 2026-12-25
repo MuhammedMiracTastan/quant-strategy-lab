@@ -17,6 +17,7 @@ from engine.simulator import (
     HAS_CPP_BACKEND,
     TRADE_DTYPE,
     _cpp_sim,
+    build_effective_ask_arrays,
     run_simulation,
 )
 from engine.timezone import DEFAULT_SERVER_TZ, utc_ns_to_server_components
@@ -153,13 +154,16 @@ def test_cpp_extended_be_lock_and_stagnant_timeout() -> None:
     sig.trail_offset_dist[10] = 10.0
 
     spec = get_cost_spec("XAUUSD")
-    cost_params = spec.to_kernel_params(1.0)
+    base_spread_price = float(spec.spread_pts * spec.point_size)
+    cost_params = spec.to_kernel_params(1.0)[1:]
+    ask_o, ask_h, ask_l, ask_c = build_effective_ask_arrays(arrays, base_spread_price, 1.0)
     timeout_ns = np.int64(24 * 3_600_000_000_000)
 
     for be_only in (False, True):
         for t_ns in (np.int64(0), timeout_ns):
             out_cpp = _cpp_sim.simulate_extended_core(
                 arrays["timestamps_ns"], arrays["open"], arrays["high"], arrays["low"], arrays["close"],
+                ask_o, ask_h, ask_l, ask_c,
                 st.server_date_id, st.weekday, sig.action_type,
                 sig.buy_stop_price, sig.sell_stop_price,
                 sig.long_sl_price, sig.long_tp_price, sig.short_sl_price, sig.short_tp_price,
@@ -169,6 +173,7 @@ def test_cpp_extended_be_lock_and_stagnant_timeout() -> None:
             )
             out_nb = simulate_gold_experiment_core(
                 arrays["timestamps_ns"], arrays["open"], arrays["high"], arrays["low"], arrays["close"],
+                ask_o, ask_h, ask_l, ask_c,
                 st.server_date_id, st.weekday, sig.action_type,
                 sig.buy_stop_price, sig.sell_stop_price,
                 sig.long_sl_price, sig.long_tp_price, sig.short_sl_price, sig.short_tp_price,

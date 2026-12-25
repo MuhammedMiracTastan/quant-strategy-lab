@@ -31,7 +31,7 @@ if __package__ in (None, ""):
 
 from data.loader import dataframe_to_arrays, load_m1_parquet
 from engine.costs import get_cost_spec
-from engine.simulator import HAS_CPP_BACKEND, _cpp_sim, simulate_core
+from engine.simulator import HAS_CPP_BACKEND, _cpp_sim, build_effective_ask_arrays, simulate_core
 from engine.timezone import DEFAULT_SERVER_TZ, utc_ns_to_server_components
 from research.gold_deep_dive import compute_causal_h1_features
 from research.gold_m1_validation import build_m1_volfilter_signals
@@ -49,13 +49,16 @@ _PY_REPEATS = 3
 
 
 def _make_kernel_args(arrays, st, sig, cost_spec):
-    spread_p, slip_p, comm_r, sw_l, sw_s, sw_3x = cost_spec.to_kernel_params(1.0)
+    base_spread_price = float(cost_spec.spread_pts * cost_spec.point_size)
+    _, slip_p, comm_r, sw_l, sw_s, sw_3x = cost_spec.to_kernel_params(1.0)
+    ask_o, ask_h, ask_l, ask_c = build_effective_ask_arrays(arrays, base_spread_price, 1.0)
     return (
         np.ascontiguousarray(arrays["timestamps_ns"], dtype=np.int64),
         np.ascontiguousarray(arrays["open"], dtype=np.float64),
         np.ascontiguousarray(arrays["high"], dtype=np.float64),
         np.ascontiguousarray(arrays["low"], dtype=np.float64),
         np.ascontiguousarray(arrays["close"], dtype=np.float64),
+        ask_o, ask_h, ask_l, ask_c,
         np.ascontiguousarray(st.server_date_id, dtype=np.int32),
         np.ascontiguousarray(st.weekday, dtype=np.int8),
         np.ascontiguousarray(sig.action_type, dtype=np.int8),
@@ -69,7 +72,7 @@ def _make_kernel_args(arrays, st, sig, cost_spec):
         np.ascontiguousarray(sig.trail_offset_dist, dtype=np.float64),
         np.ascontiguousarray(sig.force_exit, dtype=np.int8),
         np.ascontiguousarray(sig.cancel_pending, dtype=np.int8),
-        spread_p, slip_p, comm_r, sw_l, sw_s, sw_3x,
+        slip_p, comm_r, sw_l, sw_s, sw_3x,
     )
 
 
@@ -89,14 +92,16 @@ def _measure_cold_numba_ms(parquet_path: Path, symbol: str) -> float:
         "from data.loader import load_m1_parquet, dataframe_to_arrays; "
         "from engine.timezone import utc_ns_to_server_components; "
         "from engine.costs import get_cost_spec; "
-        "from engine.simulator import simulate_core; "
+        "from engine.simulator import build_effective_ask_arrays, simulate_core; "
         "from strategies import turnaround_tuesday_signals; "
         f"df=load_m1_parquet('{parquet_path.as_posix()}'); "
         "a=dataframe_to_arrays(df); st=utc_ns_to_server_components(a['timestamps_ns']); "
         "sig=turnaround_tuesday_signals(a,st,40); "
-        f"c=get_cost_spec('{symbol}').to_kernel_params(1.0); "
+        f"cs=get_cost_spec('{symbol}'); sp=float(cs.spread_pts*cs.point_size); "
+        "c=cs.to_kernel_params(1.0)[1:]; "
+        "ao,ah,al,ac=build_effective_ask_arrays(a,sp,1.0); "
         "t0=time.perf_counter(); "
-        "simulate_core(a['timestamps_ns'],a['open'],a['high'],a['low'],a['close'],"
+        "simulate_core(a['timestamps_ns'],a['open'],a['high'],a['low'],a['close'],ao,ah,al,ac,"
         "st.server_date_id,st.weekday,sig.action_type,sig.buy_stop_price,sig.sell_stop_price,"
         "sig.long_sl_price,sig.long_tp_price,sig.short_sl_price,sig.short_tp_price,"
         "sig.trail_activation_dist,sig.trail_offset_dist,sig.force_exit,sig.cancel_pending,*c); "
@@ -118,14 +123,17 @@ def _measure_cold_cpp_ms(parquet_path: Path, symbol: str) -> float:
         "from data.loader import load_m1_parquet, dataframe_to_arrays; "
         "from engine.timezone import utc_ns_to_server_components; "
         "from engine.costs import get_cost_spec; "
+        "from engine.simulator import build_effective_ask_arrays; "
         "from strategies import turnaround_tuesday_signals; "
         f"df=load_m1_parquet('{parquet_path.as_posix()}'); "
         "a=dataframe_to_arrays(df); st=utc_ns_to_server_components(a['timestamps_ns']); "
         "sig=turnaround_tuesday_signals(a,st,40); "
-        f"c=get_cost_spec('{symbol}').to_kernel_params(1.0); "
+        f"cs=get_cost_spec('{symbol}'); sp=float(cs.spread_pts*cs.point_size); "
+        "c=cs.to_kernel_params(1.0)[1:]; "
+        "ao,ah,al,ac=build_effective_ask_arrays(a,sp,1.0); "
         "t0=time.perf_counter(); "
         "from engine import _cpp_simulator; "
-        "_cpp_simulator.simulate_core(a['timestamps_ns'],a['open'],a['high'],a['low'],a['close'],"
+        "_cpp_simulator.simulate_core(a['timestamps_ns'],a['open'],a['high'],a['low'],a['close'],ao,ah,al,ac,"
         "st.server_date_id,st.weekday,sig.action_type,sig.buy_stop_price,sig.sell_stop_price,"
         "sig.long_sl_price,sig.long_tp_price,sig.short_sl_price,sig.short_tp_price,"
         "sig.trail_activation_dist,sig.trail_offset_dist,sig.force_exit,sig.cancel_pending,*c); "

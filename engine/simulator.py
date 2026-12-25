@@ -1,11 +1,17 @@
 """Phase-2 (C++20 / pybind11) compatible M1 backtest simulation kernel.
 
-Design boundary
----------------
-``simulate_core`` is compiled with ``@numba.njit`` and accepts ONLY flat
-contiguous NumPy arrays and scalar primitives — zero Pandas objects enter the
-inner loop. In Phase 2, this single function can be swapped for a C++20
-``pybind11`` extension with an identical signature and return dtype.
+Bid/Ask execution model
+-----------------------
+Signals and indicators remain on the Bid stream. Order triggers, fills,
+trailing stops, and mark-to-market valuations use the exact executable side:
+  - Long entry: Ask | Long exit / trailing / MTM: Bid
+  - Short entry: Bid | Short exit / trailing / MTM: Ask
+  - Buy Stop triggers/fills on Ask | Sell Stop triggers/fills on Bid
+  - Effective Ask with cost multiplier ``m`` and crossed-quote guard:
+        Ask_m = Bid + m * max(Ask - Bid, 0)
+    (falls back to ``Bid + m * spread_price`` when ``ask_*`` columns are absent).
+Spread is embedded in the Bid/Ask prices and is NEVER deducted a second time.
+Slippage, commission, and swap apply identically on top.
 """
 
 from __future__ import annotations
@@ -81,6 +87,31 @@ TRADE_DTYPE = np.dtype(
 )
 
 
+def build_effective_ask_arrays(
+    arrays: dict[str, np.ndarray],
+    base_spread_price: float,
+    cost_multiplier: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build contiguous effective Ask OHLC arrays with crossed-quote protection.
+
+    Uses ``Ask_m = Bid + m * max(Ask - Bid, 0)`` when ``ask_*`` columns are
+    present, or ``Ask_m = Bid + m * base_spread_price`` otherwise.
+    """
+    m = float(cost_multiplier)
+    out: list[np.ndarray] = []
+    has_all_ask = all(f"ask_{c}" in arrays for c in ("open", "high", "low", "close"))
+    for c in ("open", "high", "low", "close"):
+        bid = np.ascontiguousarray(arrays[c], dtype=np.float64)
+        if has_all_ask:
+            ask_raw = np.ascontiguousarray(arrays[f"ask_{c}"], dtype=np.float64)
+            eff_spread = np.maximum(ask_raw - bid, 0.0)
+            ask_m = bid + m * eff_spread
+        else:
+            ask_m = bid + m * float(base_spread_price)
+        out.append(np.ascontiguousarray(ask_m, dtype=np.float64))
+    return out[0], out[1], out[2], out[3]
+
+
 @numba.njit
 def _record_trade(
     trades: np.ndarray,
@@ -93,24 +124,22 @@ def _record_trade(
     exit_reason: int,
     raw_entry: float,
     raw_exit: float,
-    spread_price: float,
     slippage_price: float,
     commission_rate: float,
     swap_cost: float,
     mae: float,
     mfe: float,
 ) -> float:
-    """Apply broker costs, write one trade record, and return net_return."""
+    """Apply slippage/commission/swap (spread already in Bid/Ask fills) and record trade."""
     if direction == 1:
-        # Long: enter at Ask + slippage, exit at Bid - slippage
-        eff_entry = raw_entry + spread_price + slippage_price
+        eff_entry = raw_entry + slippage_price
         eff_exit = raw_exit - slippage_price
     else:
-        # Short: enter at Bid - slippage, exit at Ask + slippage
         eff_entry = raw_entry - slippage_price
-        eff_exit = raw_exit + spread_price + slippage_price
+        eff_exit = raw_exit + slippage_price
 
     commission_cost = commission_rate * raw_entry
+    # Fill-based gross return (spread already embedded in raw_entry/raw_exit)
     gross_ret = direction * (raw_exit - raw_entry) / raw_entry
     net_pnl_price = direction * (eff_exit - eff_entry) - commission_cost - swap_cost
     net_ret = net_pnl_price / raw_entry
@@ -137,21 +166,20 @@ def _record_trade(
 
 @numba.njit
 def _unrealized_net_return(
-    price: float,
+    exit_side_price: float,
     direction: int,
     raw_entry: float,
-    spread_price: float,
     slippage_price: float,
     commission_rate: float,
     swap_cost: float,
 ) -> float:
-    """Compute mark-to-market net return of an open position at ``price``."""
+    """Compute MTM net return at executable exit-side price (Bid for Long, Ask for Short)."""
     if direction == 1:
-        eff_entry = raw_entry + spread_price + slippage_price
-        eff_exit = price - slippage_price
+        eff_entry = raw_entry + slippage_price
+        eff_exit = exit_side_price - slippage_price
     else:
         eff_entry = raw_entry - slippage_price
-        eff_exit = price + spread_price + slippage_price
+        eff_exit = exit_side_price + slippage_price
     commission_cost = commission_rate * raw_entry
     return (direction * (eff_exit - eff_entry) - commission_cost - swap_cost) / raw_entry
 
@@ -163,6 +191,10 @@ def simulate_core(
     high: np.ndarray,
     low: np.ndarray,
     close: np.ndarray,
+    ask_open: np.ndarray,
+    ask_high: np.ndarray,
+    ask_low: np.ndarray,
+    ask_close: np.ndarray,
     server_date_id: np.ndarray,
     server_weekday: np.ndarray,
     action_type: np.ndarray,
@@ -176,18 +208,17 @@ def simulate_core(
     trail_offset_dist: np.ndarray,
     force_exit: np.ndarray,
     cancel_pending: np.ndarray,
-    spread_price: float,
     slippage_price: float,
     commission_rate: float,
     swap_long_daily: float,
     swap_short_daily: float,
     swap_3x_weekday: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-    """Run conservative M1 event-driven simulation on flat NumPy arrays.
+    """Run conservative Bid/Ask M1 event-driven simulation on flat NumPy arrays.
 
     Intra-bar rule: SL is ALWAYS checked before TP on the same M1 bar.
     Trailing stop activates strictly after SL/TP checks for the bar,
-    protecting subsequent bars with zero intra-bar look-ahead.
+    tracking Bid high (Long) and Ask low (Short).
     """
     n = timestamps_ns.shape[0]
     if n == 0:
@@ -198,7 +229,6 @@ def simulate_core(
             0.0,
         )
 
-    # Pre-count unique server dates for exact daily MTM equity array
     n_days = 1
     for i in range(1, n):
         if server_date_id[i] != server_date_id[i - 1]:
@@ -206,11 +236,9 @@ def simulate_core(
 
     unique_dates = np.empty(n_days, dtype=np.int32)
     daily_equity = np.ones(n_days, dtype=np.float64)
-    # Worst-case upper bound on trades is n (one per bar)
     trades = np.empty(n, dtype=TRADE_DTYPE)
     n_trades = 0
 
-    # Active position state
     pos_dir = 0
     pos_entry_idx = 0
     pos_entry_time = 0
@@ -226,7 +254,6 @@ def simulate_core(
     mae = 0.0
     mfe = 0.0
 
-    # Pending stop order state (supports OCO)
     has_buy_stop = False
     pend_buy_price = np.nan
     pend_buy_sl = np.nan
@@ -238,7 +265,6 @@ def simulate_core(
     pend_trail_act = np.nan
     pend_trail_off = np.nan
 
-    # Equity & bar-level drawdown tracking (multiplicative compounding, base 1.0)
     realized_eq = 1.0
     peak_eq = 1.0
     bar_max_dd = 0.0
@@ -248,7 +274,6 @@ def simulate_core(
 
     for i in range(n):
         if i > 0 and server_date_id[i] != unique_dates[day_idx]:
-            # Accumulate overnight swap BEFORE time exits on the new server date
             if pos_dir != 0 and server_date_id[i] > unique_dates[day_idx]:
                 days_mult = 3.0 if server_weekday[i - 1] == swap_3x_weekday else 1.0
                 swap_rate = swap_long_daily if pos_dir == 1 else swap_short_daily
@@ -262,9 +287,9 @@ def simulate_core(
             has_buy_stop = False
             has_sell_stop = False
 
-        # 2. Time-based forced exit at bar open
+        # 2. Time-based forced exit at executable side open (Bid for Long, Ask for Short)
         if pos_dir != 0 and force_exit[i] == 1:
-            raw_exit = open_[i]
+            raw_exit = open_[i] if pos_dir == 1 else ask_open[i]
             net_ret = _record_trade(
                 trades,
                 n_trades,
@@ -276,7 +301,6 @@ def simulate_core(
                 int(EXIT_TIME),
                 raw_entry,
                 raw_exit,
-                spread_price,
                 slippage_price,
                 commission_rate,
                 swap_cost,
@@ -300,11 +324,11 @@ def simulate_core(
         # 3. Handle new entry/order signals when flat
         if pos_dir == 0:
             act = action_type[i]
-            if act == 1:  # ACTION_MARKET_LONG
+            if act == 1:  # ACTION_MARKET_LONG -> enter at Ask open
                 pos_dir = 1
                 pos_entry_idx = i
                 pos_entry_time = timestamps_ns[i]
-                raw_entry = open_[i]
+                raw_entry = ask_open[i]
                 pos_sl = long_sl_price[i]
                 pos_tp = long_tp_price[i]
                 pos_trail_act = trail_activation_dist[i]
@@ -317,7 +341,7 @@ def simulate_core(
                 mfe = 0.0
                 has_buy_stop = False
                 has_sell_stop = False
-            elif act == 2:  # ACTION_MARKET_SHORT
+            elif act == 2:  # ACTION_MARKET_SHORT -> enter at Bid open
                 pos_dir = -1
                 pos_entry_idx = i
                 pos_entry_time = timestamps_ns[i]
@@ -360,14 +384,14 @@ def simulate_core(
                 pend_trail_act = trail_activation_dist[i]
                 pend_trail_off = trail_offset_dist[i]
 
-        # 4. Check pending Stop / OCO fills when still flat
+        # 4. Pending Stop / OCO fills (Buy Stop on Ask, Sell Stop on Bid)
         if pos_dir == 0 and (has_buy_stop or has_sell_stop):
-            buy_hit = has_buy_stop and high[i] >= pend_buy_price
+            buy_hit = has_buy_stop and ask_high[i] >= pend_buy_price
             sell_hit = has_sell_stop and low[i] <= pend_sell_price
 
             fill_side = 0
             if buy_hit and sell_hit:
-                d_buy = pend_buy_price - open_[i]
+                d_buy = pend_buy_price - ask_open[i]
                 if d_buy < 0.0:
                     d_buy = 0.0
                 d_sell = open_[i] - pend_sell_price
@@ -383,7 +407,7 @@ def simulate_core(
                 pos_dir = 1
                 pos_entry_idx = i
                 pos_entry_time = timestamps_ns[i]
-                raw_entry = open_[i] if open_[i] > pend_buy_price else pend_buy_price
+                raw_entry = ask_open[i] if ask_open[i] > pend_buy_price else pend_buy_price
                 pos_sl = pend_buy_sl
                 pos_tp = pend_buy_tp
                 pos_trail_act = pend_trail_act
@@ -395,7 +419,6 @@ def simulate_core(
                 mae = 0.0
                 mfe = 0.0
                 entered_via_stop = True
-                # OCO: cancel opposite pending order immediately
                 has_buy_stop = False
                 has_sell_stop = False
             elif fill_side == -1:
@@ -414,12 +437,12 @@ def simulate_core(
                 mae = 0.0
                 mfe = 0.0
                 entered_via_stop = True
-                # OCO: cancel opposite pending order immediately
                 has_buy_stop = False
                 has_sell_stop = False
 
         # 5. Active position bar management (SL always checked BEFORE TP)
         if pos_dir == 1:
+            # Long exits, trailing, and MTM use Bid
             adv_ret = (low[i] - raw_entry) / raw_entry
             fav_ret = (high[i] - raw_entry) / raw_entry
             if adv_ret < mae:
@@ -431,7 +454,6 @@ def simulate_core(
             exit_reason = 0
             raw_exit = 0.0
 
-            # Conservative intra-bar priority: SL first
             if not math.isnan(pos_sl) and low[i] <= pos_sl:
                 if entered_via_stop:
                     raw_exit = pos_sl
@@ -459,7 +481,6 @@ def simulate_core(
                     exit_reason,
                     raw_entry,
                     raw_exit,
-                    spread_price,
                     slippage_price,
                     commission_rate,
                     swap_cost,
@@ -479,13 +500,12 @@ def simulate_core(
                 swap_cost = 0.0
                 daily_equity[day_idx] = realized_eq
             else:
-                # Bar-level MTM drawdown using adverse extreme (low)
                 unr_adv = _unrealized_net_return(
-                    low[i], 1, raw_entry, spread_price, slippage_price, commission_rate, swap_cost
+                    low[i], 1, raw_entry, slippage_price, commission_rate, swap_cost
                 )
                 eq_adv = max(0.0, realized_eq * (1.0 + unr_adv))
                 unr_fav = _unrealized_net_return(
-                    high[i], 1, raw_entry, spread_price, slippage_price, commission_rate, swap_cost
+                    high[i], 1, raw_entry, slippage_price, commission_rate, swap_cost
                 )
                 eq_fav = max(0.0, realized_eq * (1.0 + unr_fav))
                 if eq_fav > peak_eq:
@@ -496,11 +516,10 @@ def simulate_core(
                         bar_max_dd = dd
 
                 unr_close = _unrealized_net_return(
-                    close[i], 1, raw_entry, spread_price, slippage_price, commission_rate, swap_cost
+                    close[i], 1, raw_entry, slippage_price, commission_rate, swap_cost
                 )
                 daily_equity[day_idx] = max(0.0, realized_eq * (1.0 + unr_close))
 
-                # Update Trailing Stop AFTER SL/TP check (guards next bar onward)
                 if high[i] > pos_peak:
                     pos_peak = high[i]
                 if not math.isnan(pos_trail_act) and pos_trail_act > 0.0:
@@ -512,8 +531,9 @@ def simulate_core(
                             pos_sl = cand_sl
 
         elif pos_dir == -1:
-            adv_ret = (raw_entry - high[i]) / raw_entry
-            fav_ret = (raw_entry - low[i]) / raw_entry
+            # Short exits, trailing, and MTM use Ask
+            adv_ret = (raw_entry - ask_high[i]) / raw_entry
+            fav_ret = (raw_entry - ask_low[i]) / raw_entry
             if adv_ret < mae:
                 mae = adv_ret
             if fav_ret > mfe:
@@ -523,19 +543,18 @@ def simulate_core(
             exit_reason = 0
             raw_exit = 0.0
 
-            # Conservative intra-bar priority: SL first
-            if not math.isnan(pos_sl) and high[i] >= pos_sl:
+            if not math.isnan(pos_sl) and ask_high[i] >= pos_sl:
                 if entered_via_stop:
                     raw_exit = pos_sl
                 else:
-                    raw_exit = open_[i] if open_[i] > pos_sl else pos_sl
+                    raw_exit = ask_open[i] if ask_open[i] > pos_sl else pos_sl
                 exit_reason = int(EXIT_TRAILING_SL) if trail_active else int(EXIT_SL)
                 exited = True
-            elif not math.isnan(pos_tp) and low[i] <= pos_tp:
+            elif not math.isnan(pos_tp) and ask_low[i] <= pos_tp:
                 if entered_via_stop:
                     raw_exit = pos_tp
                 else:
-                    raw_exit = open_[i] if open_[i] < pos_tp else pos_tp
+                    raw_exit = ask_open[i] if ask_open[i] < pos_tp else pos_tp
                 exit_reason = int(EXIT_TP)
                 exited = True
 
@@ -551,7 +570,6 @@ def simulate_core(
                     exit_reason,
                     raw_entry,
                     raw_exit,
-                    spread_price,
                     slippage_price,
                     commission_rate,
                     swap_cost,
@@ -571,13 +589,12 @@ def simulate_core(
                 swap_cost = 0.0
                 daily_equity[day_idx] = realized_eq
             else:
-                # Bar-level MTM drawdown using adverse extreme (high)
                 unr_adv = _unrealized_net_return(
-                    high[i], -1, raw_entry, spread_price, slippage_price, commission_rate, swap_cost
+                    ask_high[i], -1, raw_entry, slippage_price, commission_rate, swap_cost
                 )
                 eq_adv = max(0.0, realized_eq * (1.0 + unr_adv))
                 unr_fav = _unrealized_net_return(
-                    low[i], -1, raw_entry, spread_price, slippage_price, commission_rate, swap_cost
+                    ask_low[i], -1, raw_entry, slippage_price, commission_rate, swap_cost
                 )
                 eq_fav = max(0.0, realized_eq * (1.0 + unr_fav))
                 if eq_fav > peak_eq:
@@ -588,13 +605,12 @@ def simulate_core(
                         bar_max_dd = dd
 
                 unr_close = _unrealized_net_return(
-                    close[i], -1, raw_entry, spread_price, slippage_price, commission_rate, swap_cost
+                    ask_close[i], -1, raw_entry, slippage_price, commission_rate, swap_cost
                 )
                 daily_equity[day_idx] = max(0.0, realized_eq * (1.0 + unr_close))
 
-                # Update Trailing Stop AFTER SL/TP check (guards next bar onward)
-                if low[i] < pos_trough:
-                    pos_trough = low[i]
+                if ask_low[i] < pos_trough:
+                    pos_trough = ask_low[i]
                 if not math.isnan(pos_trail_act) and pos_trail_act > 0.0:
                     if (raw_entry - pos_trough) >= pos_trail_act:
                         trail_active = True
@@ -605,9 +621,10 @@ def simulate_core(
         else:
             daily_equity[day_idx] = realized_eq
 
-    # Close any open position at the final bar close
+    # Close any open position at final bar close (Bid for Long, Ask for Short)
     if pos_dir != 0:
         last_i = n - 1
+        final_exit = close[last_i] if pos_dir == 1 else ask_close[last_i]
         net_ret = _record_trade(
             trades,
             n_trades,
@@ -618,8 +635,7 @@ def simulate_core(
             pos_dir,
             int(EXIT_EOD),
             raw_entry,
-            close[last_i],
-            spread_price,
+            final_exit,
             slippage_price,
             commission_rate,
             swap_cost,
@@ -678,14 +694,14 @@ def run_simulation(
     cost_multiplier: float = 1.0,
     backend: BackendType = "auto",
 ) -> SimulationResult:
-    """Execute simulation kernel using flat NumPy arrays and return results.
-
-    ``backend='auto'`` prefers the compiled C++20 pybind11 extension
-    (``engine._cpp_simulator``) when available and falls back to Numba JIT.
-    """
+    """Execute simulation kernel with exact Bid/Ask triggering and fills."""
     resolved = resolve_backend(backend)
-    spread_price, slippage_price, comm_rate, swap_l, swap_s, swap_3x = (
+    base_spread_price = float(cost_spec.spread_pts * cost_spec.point_size)
+    _, slippage_price, comm_rate, swap_l, swap_s, swap_3x = (
         cost_spec.to_kernel_params(multiplier=cost_multiplier)
+    )
+    ask_o, ask_h, ask_l, ask_c = build_effective_ask_arrays(
+        arrays, base_spread_price, cost_multiplier=cost_multiplier
     )
 
     kernel_args = (
@@ -694,6 +710,10 @@ def run_simulation(
         np.ascontiguousarray(arrays["high"], dtype=np.float64),
         np.ascontiguousarray(arrays["low"], dtype=np.float64),
         np.ascontiguousarray(arrays["close"], dtype=np.float64),
+        ask_o,
+        ask_h,
+        ask_l,
+        ask_c,
         np.ascontiguousarray(server_time.server_date_id, dtype=np.int32),
         np.ascontiguousarray(server_time.weekday, dtype=np.int8),
         np.ascontiguousarray(signals.action_type, dtype=np.int8),
@@ -707,7 +727,6 @@ def run_simulation(
         np.ascontiguousarray(signals.trail_offset_dist, dtype=np.float64),
         np.ascontiguousarray(signals.force_exit, dtype=np.int8),
         np.ascontiguousarray(signals.cancel_pending, dtype=np.int8),
-        spread_price,
         slippage_price,
         comm_rate,
         swap_l,
@@ -725,7 +744,6 @@ def run_simulation(
     if unique_dates.size > 0:
         date_index = pd.to_datetime(unique_dates.astype(str), format="%Y%m%d")
         daily_equity = pd.Series(daily_eq_arr, index=date_index, name=cost_spec.symbol)
-        # Include initial day return relative to starting equity 1.0
         prev_eq = np.empty_like(daily_eq_arr)
         prev_eq[0] = 1.0
         if daily_eq_arr.size > 1:
