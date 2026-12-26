@@ -27,7 +27,20 @@ Most published retail backtests fail live trading due to hidden look-ahead bias,
 | **Gold V3** *(V1 + Causal VolFilter)* | `XAUUSD` (3.87M) | `733` tr · WR `53.48%` · PF `1.23` · `+47.48%` · Sh `0.69` · DD `10.97%` · UW `1376d` · `8/11` yrs | PF `1.32` · Sh `1.01` *(2016–21: PF `1.14`)* | `0.0270` / `1.0000` (`N=42`) / `1.0000` (`N=60`) | **BORDERLINE / FAILS BONFERRONI** *(`2.0x`: PF `1.06`)* |
 | **Daily Range Breakout OCO** | `USDJPY` (4.07M) | `2,771` tr · WR `45.25%` · PF `1.10` · `+43.67%` · Sh `0.55` · Bar DD `11.06%` · UW `1327d` | *`0.0x`: PF `1.22` · `2.0x`: PF `0.98`* | `0.0626` / `0.3130` (`N=5`) / `1.0000` (`N=60`) | **REFUTED / INSIGNIFICANT** *(`p_raw > 0.05`)* |
 
-_\*`2022–2026 Sub-Period*` is **NOT a true out-of-sample holdout**: Gold (`M1_close`, `no_tp`, ATR filter) and DAX stop rules were selected after inspecting the full `2016–2026` sample._
+_\*`2022–2026 Sub-Period*` is a **Sub-Period Stability Check (Not Blind OOS)**: Gold (`M1_close`, `no_tp`, ATR filter) and DAX stop rules were selected after inspecting the full `2016–2026` sample._
+
+### Multiple-Testing Depth: DSR, BH-FDR (`m=60`) & Breakeven Slippage
+
+Full 60-variant pool & empirical `var_sr` / `SR_0` disclosure: [`reports/multiple_testing_audit.md`](reports/multiple_testing_audit.md). `PSR/DSR` use **non-annualized daily calendar returns** (`sim.daily_returns`) and raw Pearson kurtosis (Normal = `3.0`). `q_BH` adjusts two-sided trade `t-test` `p_raw` over the true `m=13 / 42 / 5` family pools and full `m=60` repo pool.
+
+| Strategy | Skew | Kurt | `PSR(0)` | `DSR` *(Fam / Repo)* | `q_BH` *(Fam / Repo)* | Breakeven Slip *(bps/side \| RT)* |
+| --- | --- | --- | --- | --- | --- | --- |
+| `DAX_NoSL` | `3.13` | `68.48` | `0.9997` | **`0.9982`** / `0.8351` | **`0.0049` / `0.0228`** | **`17.96`** \| `35.91` |
+| `DAX_SL_2xATR14` | `2.89` | `69.57` | `0.9986` | `0.9937` / `0.7212` | `0.0085` / `0.0333` | `15.88` \| `31.76` |
+| `Gold_Baseline_H1` | `1.66` | `11.79` | `0.8391` | `0.1745` / `0.0926` | `0.4203` / `0.3965` | `0.88` \| `1.77` |
+| `Gold_V1_M1_NoTP` | `1.33` | `11.74` | `0.9848` | `0.5863` / `0.4309` | `0.1672` / `0.1146` | `1.93` \| `3.86` |
+| `Gold_V3_M1_VolFilter` | `1.77` | `20.93` | `0.9917` | `0.6662` / `0.5132` | `0.1504` / `0.0811` | `2.65` \| `5.30` |
+| `USDJPY_DRB_OCO_6h` | `0.73` | `12.10` | `0.9702` | `0.9266` / `0.3271` | `0.1364` / `0.1391` | `0.65` \| `1.31` |
 
 ### Multiple-Testing Variant Inventory
 
@@ -38,7 +51,7 @@ _\*`2022–2026 Sub-Period*` is **NOT a true out-of-sample holdout**: Gold (`M1_
 | `USDJPY` (`USDJPY`) | `1` | `4` | **`5`** | `DRB_OCO_6h` + `range_hours ∈ {4,5,7,8}` excl. `6` |
 | **`ALL_REPO`** | **`26`** | **`34`** | **`60`** | Excludes cost-stress runs on fixed signals; `+7` portfolio overlays noted separately |
 
-> **Forensic DAX Finding (Exposure, Drift & Tail Risk):** Turnaround Tuesday is a short-horizon mean-reversion rule (`Mon 09:05 → Tue 22:55` Athens time, max `~37.8h` per trade, `237` trades across `2,819` days) earning `41.53 bps` gross (`37.47 bps` net on real Ask) and remaining positive in both `2020` (`+11.93%`) and `2022` (`+9.03%`). It is the **only variant in the repo that survives within-family Bonferroni (`p_bonf_fam = 0.0181`)** and withstands `2.0x` friction at `PF 1.72`. Its main trade-off is overnight gap/tail risk (`Worst Trade -5.20%`, `Worst MAE -5.75%`, `Worst Day MTM -5.60%`). Fixed `3%–5%` stops whipsaw near reversal lows and worsen `MC P95 DD` (`19.04% → 23.13%–24.88%`); only `2× Daily ATR(14)` (`shift(1)`) lowers `Bar MTM DD` (`13.32% → 10.84%`) and raises `Calmar` (`0.60 → 0.64`), though at `p_bonf_fam = 0.0698`.
+> **Forensic DAX Finding (Exposure, Drift & Tail Risk):** Turnaround Tuesday is a short-horizon mean-reversion rule (`Mon 09:05 → Tue 22:55` Athens time, max `~37.8h` per trade, `237` trades across `2,819` days) earning `41.53 bps` gross (`37.47 bps` net on real Ask) and remaining positive in both `2020` (`+11.93%`) and `2022` (`+9.03%`). It is the **only variant in the repo that survives within-family Bonferroni (`p_bonf_fam = 0.0181`), BH-FDR (`q_BH_fam = 0.0049`, `q_BH_repo = 0.0228`), and family DSR (`0.9982`)**, with **`17.96 bps/side`** breakeven extra slippage. Its main trade-off is tail risk (`Worst Trade -5.20%`, `Worst MAE -5.75%`, `Worst Day MTM -5.60%`). Diagnostic decomposition shows the 5 worst trades came primarily from **active-session selloffs** rather than closed-market CFD gaps (`2020-02-24`: `-5.20%` = `-0.05%` gap + `-5.12%` session; `2016-07-04` pre-24h CFD had `-0.37%` gap / `-2.67%` session). Across causal `Daily ATR(14)%` terciles *(diagnostic only — no filter added)*, `High Vol (>1.87%)` drove `+63.48%` (`80.36 bps`/trade, PF `2.86`) vs. `Low Vol` (`17.47 bps`, PF `1.42`, worst trade `-5.20%` during the Feb 2020 vol shock) and `Mid Vol` (`14.59 bps`, PF `1.29`). Fixed `3%–5%` stops worsen `MC P95 DD`; only `2× Daily ATR(14)` (`shift(1)`) lowers `Bar MTM DD` (`13.32% → 10.84%`) and raises `Calmar` (`0.60 → 0.64`).
 >
 > **Forensic Gold Finding (Replication Gap, Separate Plateaus & Bonferroni):** Switching from `H1_close` (PF `1.08`) to `M1_close` with fixed `1.0%` TP removed narrows the gap to the external claim (`0.0x`: PF `1.38`, `10/11` profitable years; `1.0x` real Ask: PF `1.16`, `9/11` yrs). Separate `3×3` plateau grids (`lookback ∈ {125,175,225}` × `sl/trail ∈ {0.40%,0.50%,0.60%}`, real Ask `1.0x`) show `9/9` cells with `PF > 1.05` on **both** `V1` (`PF 1.09–1.23`, `Sharpe 0.40–0.81`) and `V3` (`PF 1.08–1.24`, `Sharpe 0.26–0.70`, `Max UW 1,124d–2,055d`). However, under real Ask spreads and the `N=42` family multiple-testing count, **neither `V1` (`p_raw=0.0478`) nor `V3` (`p_raw=0.0270`) survives Bonferroni correction** (`p_bonf_fam = 1.0000`), and `2016–2021` performance alone is statistically insignificant (`V1 p=0.4257`, `V3 p=0.3337`).
 >
@@ -95,7 +108,7 @@ The simulation kernel accepts **only flat contiguous NumPy arrays (Bid + Ask OHL
 | `Numba JIT (Warm, 5-run median)` | **`112.57 ms`** | **`100.32`** | **`287.50×`** | — |
 | **`C++20 pybind11` (Warm, 5-run median)** | `132.11 ms` | `85.47` | `244.96×` | **`34.5 ms` (`234.9×` faster)** |
 
-- **Numerical Parity & Tests:** **`30 / 30` `pytest` tests passing**, covering exact side-aware Bid/Ask fills, OCO cancellation, SL-before-TP, causal `merge_bid_ask_day` (no `ffill`/`bfill`), `Max Underwater Duration` (including unrecovered tails), circular/moving `Block Bootstrap`, multiple-testing inventory counts, zero-look-ahead perturbation checks, and **`atol=1e-12` numerical parity between C++20 and Numba across all 11.29M real Bid+Ask M1 bars**.
+- **Numerical Parity & Tests:** **`35 / 35` `pytest` tests passing**, covering exact side-aware Bid/Ask fills, OCO cancellation, SL-before-TP, causal `merge_bid_ask_day` (no `ffill`/`bfill`), `Max Underwater Duration` (including unrecovered tails), circular/moving `Block Bootstrap`, `PSR/DSR/BH-FDR/Breakeven Slippage`, multiple-testing inventory counts, zero-look-ahead perturbation checks, and **`atol=1e-12` numerical parity between C++20 and Numba across all 11.29M real Bid+Ask M1 bars**.
 
 ---
 
@@ -127,8 +140,9 @@ python data/fetch_dukascopy.py --symbols XAUUSD USDJPY DEUIDXEUR --start 2016-01
 # 4. Run full test suite (includes C++20 vs Numba 11.29M-bar atol=1e-12 parity)
 python -m pytest -v
 
-# 5. Reproduce Ask/spread audit, research reports, portfolio study, and engine benchmark
+# 5. Reproduce Ask/spread audit, 60-variant MT audit, research reports, portfolio study & benchmark
 python research/ask_spread_audit.py
+python research/multiple_testing_audit.py
 python run_research.py --strategies all
 python research/gold_deep_dive.py
 python research/gold_m1_validation.py

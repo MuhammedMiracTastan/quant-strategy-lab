@@ -64,6 +64,7 @@ from research.gold_deep_dive import (
     slice_inputs,
 )
 from research.gold_m1_validation import build_m1_volfilter_signals
+from research.multiple_testing_audit import run_full_60_variant_audit
 from strategies import (
     channel_breakout_signals,
     daily_range_breakout_signals,
@@ -1016,6 +1017,118 @@ def main() -> None:
         full_port_bundles["Final_2Sleeve_CappedSL_RP"], dax_sl_full_r, gv3_full_r, "DAX", "Gold_V3"
     )
 
+    # ------------------------------------------------------------------
+    # SECTION 1.4 & 1.5: DAX Worst-5 Gap Audit & ATR(14)% Regime Terciles
+    # (Strictly diagnostic — NO new filter derived or added.)
+    # ------------------------------------------------------------------
+    dax_nosl_full_sim = dax_sims_by_split[("DAX_NoSL", "Full (2016-2026)")]
+    dax_nosl_tr = dax_nosl_full_sim.trades
+    dax_ts = dax_arr["timestamps_ns"]
+    dax_o = dax_arr["open"]
+    dax_c = dax_arr["close"]
+    entry_atr_pct_all = np.array(
+        [
+            float(dax_atr14[dax_bdi[int(t["entry_idx"])]] / dax_o[int(t["entry_idx"])] * 100.0)
+            if np.isfinite(dax_atr14[dax_bdi[int(t["entry_idx"])]])
+            else float("nan")
+            for t in dax_nosl_tr
+        ],
+        dtype=np.float64,
+    )
+
+    worst5_order = np.argsort(dax_nosl_tr["net_return"])[:5]
+    worst5_rows = []
+    for rank, k in enumerate(worst5_order, 1):
+        t = dax_nosl_tr[int(k)]
+        i0, i1 = int(t["entry_idx"]), int(t["exit_idx"])
+        raw_e = float(t["raw_entry_price"])
+        e_ath = pd.Timestamp(int(t["entry_time_ns"]), unit="ns", tz="UTC").tz_convert(DEFAULT_SERVER_TZ)
+        x_ath = pd.Timestamp(int(t["exit_time_ns"]), unit="ns", tz="UTC").tz_convert(DEFAULT_SERVER_TZ)
+        gross_pct = float(t["gross_return"] * 100.0)
+        net_pct = float(t["net_return"] * 100.0)
+
+        dt_min = np.diff(dax_ts[i0 : i1 + 1]) / 60e9
+        gap_idxs = np.flatnonzero(dt_min > 15.0)
+        gap_pts = 0.0
+        gap_windows: list[str] = []
+        for g in gap_idxs:
+            j = i0 + int(g) + 1
+            gp = float(dax_o[j] - dax_c[j - 1])
+            gap_pts += gp
+            t_prev = pd.Timestamp(int(dax_ts[j - 1]), unit="ns", tz="UTC").tz_convert(DEFAULT_SERVER_TZ)
+            t_next = pd.Timestamp(int(dax_ts[j]), unit="ns", tz="UTC").tz_convert(DEFAULT_SERVER_TZ)
+            gap_windows.append(f"{t_prev.strftime('%H:%M')}->{t_next.strftime('%H:%M')} ({int(dt_min[g])}m)")
+
+        cfd_gap_pct = (gap_pts / raw_e) * 100.0
+        active_sess_pct = gross_pct - cfd_gap_pct
+
+        # Also measure Mon 22:55/last-bar -> Tue >=09:00 cash-open bridge move
+        sl_wd = dax_st.weekday[i0 : i1 + 1]
+        sl_mod = dax_st.minute_of_day[i0 : i1 + 1]
+        mon_pos = np.flatnonzero(sl_wd == 0)
+        tue_0900_pos = np.flatnonzero((sl_wd == 1) & (sl_mod >= 540))
+        if mon_pos.size > 0 and tue_0900_pos.size > 0:
+            j_mon_last = i0 + int(mon_pos[-1])
+            j_tue_open = i0 + int(tue_0900_pos[0])
+            mon_tue_bridge_pct = float((dax_o[j_tue_open] - dax_c[j_mon_last]) / raw_e * 100.0)
+        else:
+            mon_tue_bridge_pct = float("nan")
+
+        worst5_rows.append(
+            {
+                "Rank": rank,
+                "Entry_Athens": e_ath.strftime("%Y-%m-%d %H:%M"),
+                "Exit_Athens": x_ath.strftime("%Y-%m-%d %H:%M"),
+                "Net_Ret%": net_pct,
+                "Gross_Ret%": gross_pct,
+                "CFD_Closed_Gap%": cfd_gap_pct,
+                "Active_Session%": active_sess_pct,
+                "MonCls_Tue09%": mon_tue_bridge_pct,
+                "Entry_ATR14%": float(entry_atr_pct_all[int(k)]),
+                "Gap_Window": "; ".join(gap_windows) if gap_windows else "None",
+            }
+        )
+    dax_worst5_df = pd.DataFrame(worst5_rows)
+
+    # Volatility Regime Terciles (causal prior-day Daily ATR(14)% — diagnostic only)
+    valid_mask = np.isfinite(entry_atr_pct_all)
+    q1, q2 = np.quantile(entry_atr_pct_all[valid_mask], [1.0 / 3.0, 2.0 / 3.0])
+    tercile_defs = [
+        ("Low Vol (T1)", valid_mask & (entry_atr_pct_all <= q1), f"<= {q1:.2f}%"),
+        ("Mid Vol (T2)", valid_mask & (entry_atr_pct_all > q1) & (entry_atr_pct_all <= q2), f"{q1:.2f}%–{q2:.2f}%"),
+        ("High Vol (T3)", valid_mask & (entry_atr_pct_all > q2), f"> {q2:.2f}%"),
+    ]
+    regime_rows = []
+    for r_lbl, r_mask, r_rng in tercile_defs:
+        sub_r = dax_nosl_tr["net_return"][r_mask]
+        sub_mae = dax_nosl_tr["mae"][r_mask]
+        wins = float(sub_r[sub_r > 0.0].sum())
+        losses = float(abs(sub_r[sub_r < 0.0].sum()))
+        pf = wins / losses if losses > 0.0 else (float("inf") if wins > 0.0 else 0.0)
+        regime_rows.append(
+            {
+                "Regime": r_lbl,
+                "ATR14%_Range": r_rng,
+                "Trades": int(sub_r.size),
+                "WR%": float((sub_r > 0.0).mean() * 100.0),
+                "Avg_Net_bps": float(sub_r.mean() * 10_000.0),
+                "PF": pf,
+                "Sum_Ret%": float(sub_r.sum() * 100.0),
+                "Worst_Trade%": float(sub_r.min() * 100.0),
+                "Avg_MAE%": float(sub_mae.mean() * 100.0),
+                "Worst_MAE%": float(sub_mae.min() * 100.0),
+            }
+        )
+    dax_regime_df = pd.DataFrame(regime_rows)
+
+    # Full 60-variant DSR / PSR / BH-FDR / Breakeven Slippage audit
+    print("Running full 60-variant DSR / BH-FDR / Breakeven Slippage audit ...", flush=True)
+    mt_audit = run_full_60_variant_audit(dax_arr, dax_st, gold_arr, gold_st, jpy_arr, jpy_st)
+    mt_dsr_df = mt_audit["headline_df"].copy()
+    for _c in ("PSR(0)", "DSR_fam", "DSR_repo", "p_raw", "q_BH_fam", "q_BH_repo"):
+        mt_dsr_df[_c] = mt_dsr_df[_c].map(lambda x: f"{float(x):.4f}")
+    mt_var_df = mt_audit["variance_summary_df"]
+
     # Multiple-testing summary across all 6 headline strategies
     mt_specs = [
         ("DAX_NoSL", N_FAMILY_DAX, dax_sims_by_split[("DAX_NoSL", "Full (2016-2026)")]),
@@ -1103,7 +1216,7 @@ def main() -> None:
         f"- **USD/JPY (`USDJPY`):** `{jpy_n:,}` M1 bars (`{jpy_range}`)",
         f"- **Broker Server TZ:** `{DEFAULT_SERVER_TZ}` (EET/EEST, DST-aware)",
         f"- **Execution Rules:** Real Dukascopy Bid/Ask fills, zero look-ahead (`shift(1)` checked for `DAX_SL_2xATR14` & `Gold V3`), conservative intra-bar SL-before-TP.",
-        f"- **Sub-Period Note:** `2022–2026 Sub-Period*` is **NOT a true out-of-sample holdout** — `Gold V3` rules and `DAX` catastrophic stop selection were evaluated across the full 2016–2026 dataset.",
+        f"- **Sub-Period Note:** `2022–2026 Sub-Period*` is a **Sub-Period Stability Check (Not Blind OOS)** — `Gold V3` rules and `DAX` catastrophic stop selection were evaluated across the full 2016–2026 dataset.",
         f"- **Selected DAX Catastrophic Stop (`DAX_BestSL`):** **`{best_sl_name}`** (highest Full Calmar among stop variants improving both `Bar_MTM_DD%` and `Worst_Trade%` vs `DAX_NoSL`).",
         "",
         "## Executive Portfolio Decision",
@@ -1115,6 +1228,16 @@ def main() -> None:
         "## 0. Multiple-Testing & Bonferroni Summary (Full `2016–2026`, `1.0x` Real Ask)",
         "",
         _df_to_md(mt_df, int_cols={"Trades", "N_family", "N_repo"}),
+        "",
+        "### 0.1 DSR, PSR, BH-FDR (`m=60`) & Breakeven Slippage",
+        "",
+        "_Full 60-variant appendix: [`reports/multiple_testing_audit.md`](multiple_testing_audit.md). `PSR/DSR` use non-annualized daily returns (`sim.daily_returns`) and raw Pearson kurtosis (Normal = `3.0`). `q_BH` uses the true `m=13 / 42 / 5` family pools and `m=60` repo pool._",
+        "",
+        _df_to_md(mt_dsr_df),
+        "",
+        "### 0.2 Empirical Sharpe Variance & Expected Max Null Sharpe (`SR_0`)",
+        "",
+        _df_to_md(mt_var_df, int_cols={"N_Trials"}),
         "",
         "### Variant Inventory",
         "",
@@ -1133,6 +1256,16 @@ def main() -> None:
         "### 1.3 DAX Trade-Sequence Monte Carlo: IID vs. Circular Block (`b=5`, `b=10`)",
         "",
         _df_to_md(dax_mc_df),
+        "",
+        "### 1.4 Worst 5 `DAX_NoSL` Trades & Overnight Gap Decomposition (Diagnostic Only)",
+        "",
+        "_`CFD_Closed_Gap%` = sum of `open[j] - close[j-1]` across gaps `> 15 min` (market closure). `Active_Session% = Gross_Ret% - CFD_Closed_Gap%`. `MonCls_Tue09%` shows the broader Monday-close to Tuesday `09:00` cash-open bridge (for reference; includes overnight CFD trading)._",
+        "",
+        _df_to_md(dax_worst5_df, int_cols={"Rank"}),
+        "",
+        "### 1.5 `DAX_NoSL` Volatility Regime Terciles (`Daily ATR(14)%` [t-1] — Diagnostic Only, No New Filter)",
+        "",
+        _df_to_md(dax_regime_df, int_cols={"Trades"}),
         "",
         "![DAX Tail-Risk & Stop Comparison](dax_tail_risk_sl.png)",
         "",
