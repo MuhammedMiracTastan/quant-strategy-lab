@@ -5,7 +5,7 @@
 - **USD/JPY (`USDJPY`):** `4,065,925` M1 bars (`2016-01-03 22:00:00+00:00 → 2026-11-30 23:59:00+00:00`)
 - **Broker Server TZ:** `Europe/Athens` (EET/EEST, DST-aware)
 - **Execution Rules:** Real Dukascopy Bid/Ask fills, zero look-ahead (`shift(1)` checked for `DAX_SL_2xATR14` & `Gold V3`), conservative intra-bar SL-before-TP.
-- **Sub-Period Note:** `2022–2026 Sub-Period*` is **NOT a true out-of-sample holdout** — `Gold V3` rules and `DAX` catastrophic stop selection were evaluated across the full 2016–2026 dataset.
+- **Sub-Period Note:** `2022–2026 Sub-Period*` is a **Sub-Period Stability Check (Not Blind OOS)** — `Gold V3` rules and `DAX` catastrophic stop selection were evaluated across the full 2016–2026 dataset.
 - **Selected DAX Catastrophic Stop (`DAX_BestSL`):** **`DAX_SL_2xATR14`** (highest Full Calmar among stop variants improving both `Bar_MTM_DD%` and `Worst_Trade%` vs `DAX_NoSL`).
 
 ## Executive Portfolio Decision
@@ -24,6 +24,28 @@
 | Gold_V1_M1_NoTP | 1101 | 1.16 | 1707d | 1.98 | 0.0478 | 42 | 1.0000 | 60 | 1.0000 | BORDERLINE / FAILS BONFERRONI |
 | Gold_V3_M1_VolFilter | 733 | 1.23 | 1376d | 2.22 | 0.0270 | 42 | 1.0000 | 60 | 1.0000 | BORDERLINE / FAILS BONFERRONI |
 | USDJPY_DRB_OCO_6h | 2771 | 1.10 | 1327d | 1.86 | 0.0626 | 5 | 0.3130 | 60 | 1.0000 | NOT SIGNIFICANT (p_raw > 0.05) |
+
+### 0.1 DSR, PSR, BH-FDR (`m=60`) & Breakeven Slippage
+
+_Full 60-variant appendix: [`reports/multiple_testing_audit.md`](multiple_testing_audit.md). `PSR/DSR` use non-annualized daily returns (`sim.daily_returns`) and raw Pearson kurtosis (Normal = `3.0`). `q_BH` uses the true `m=13 / 42 / 5` family pools and `m=60` repo pool._
+
+| Strategy | Skew | Kurt | PSR(0) | DSR_fam | DSR_repo | p_raw | q_BH_fam | q_BH_repo | BE_Slip_Side_bps | BE_Slip_RT_bps | Lin_Approx_Side_bps | Root_PF |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| DAX_NoSL | 3.13 | 68.48 | 0.9997 | 0.9982 | 0.8351 | 0.0014 | 0.0049 | 0.0228 | 17.96 | 35.91 | 18.74 | 1.03 |
+| DAX_SL_2xATR14 | 2.89 | 69.57 | 0.9986 | 0.9937 | 0.7212 | 0.0054 | 0.0085 | 0.0333 | 15.88 | 31.76 | 16.70 | 1.03 |
+| Gold_Baseline_H1 | 1.66 | 11.79 | 0.8391 | 0.1745 | 0.0926 | 0.3333 | 0.4203 | 0.3965 | 0.88 | 1.77 | 0.97 | 1.01 |
+| Gold_V1_M1_NoTP | 1.33 | 11.74 | 0.9848 | 0.5863 | 0.4309 | 0.0478 | 0.1672 | 0.1146 | 1.93 | 3.86 | 2.04 | 1.01 |
+| Gold_V3_M1_VolFilter | 1.77 | 20.93 | 0.9917 | 0.6662 | 0.5132 | 0.0270 | 0.1504 | 0.0811 | 2.65 | 5.30 | 2.76 | 1.01 |
+| USDJPY_DRB_OCO_6h | 0.73 | 12.10 | 0.9702 | 0.9266 | 0.3271 | 0.0626 | 0.1364 | 0.1391 | 0.65 | 1.31 | 0.69 | 1.01 |
+
+### 0.2 Empirical Sharpe Variance & Expected Max Null Sharpe (`SR_0`)
+
+| Pool | N_Trials | Var_SR_Daily | Std_SR_Daily | SR_0_Daily | SR_0_Ann_Equiv | Min_SR_Daily | Max_SR_Daily |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| DAX | 13 | 0.000027 | 0.0052 | 0.0089 | 0.14 | 0.0488 | 0.0652 |
+| GOLD | 42 | 0.000262 | 0.0162 | 0.0358 | 0.57 | -0.0101 | 0.0582 |
+| USDJPY | 5 | 0.000045 | 0.0067 | 0.0080 | 0.13 | 0.0206 | 0.0356 |
+| ALL_REPO | 60 | 0.000336 | 0.0183 | 0.0430 | 0.68 | -0.0101 | 0.0652 |
 
 ### Variant Inventory
 
@@ -88,6 +110,26 @@
 | DAX_SL_4pct | 13.22 | 24.88 | 98.01 | 21.94 | 99.61 | 20.75 | 98.79 |
 | DAX_SL_5pct | 12.56 | 23.13 | 110.09 | 20.66 | 109.81 | 18.63 | 108.52 |
 | DAX_SL_2xATR14 | 7.11 | 21.68 | 108.32 | 17.60 | 110.18 | 16.69 | 110.76 |
+
+### 1.4 Worst 5 `DAX_NoSL` Trades & Overnight Gap Decomposition (Diagnostic Only)
+
+_`CFD_Closed_Gap%` = sum of `open[j] - close[j-1]` across gaps `> 15 min` (market closure). `Active_Session% = Gross_Ret% - CFD_Closed_Gap%`. `MonCls_Tue09%` shows the broader Monday-close to Tuesday `09:00` cash-open bridge (for reference; includes overnight CFD trading)._
+
+| Rank | Entry_Athens | Exit_Athens | Net_Ret% | Gross_Ret% | CFD_Closed_Gap% | Active_Session% | MonCls_Tue09% | Entry_ATR14% | Gap_Window |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 2020-02-24 09:05 | 2020-02-25 22:55 | -5.20 | -5.17 | -0.05 | -5.12 | 1.38 | 1.23 | 22:59->01:00 (121m) |
+| 2 | 2020-10-26 09:05 | 2020-10-27 22:55 | -4.09 | -4.06 | 0.02 | -4.09 | 0.39 | 1.74 | 22:59->01:00 (121m) |
+| 3 | 2022-02-21 09:05 | 2022-02-22 22:55 | -3.68 | -3.65 | 0.03 | -3.68 | 0.17 | 1.96 | 23:00->01:00 (120m) |
+| 4 | 2016-07-04 09:05 | 2016-07-05 22:55 | -3.07 | -3.04 | -0.37 | -2.67 | -0.37 | 2.78 | 22:59->09:00 (601m) |
+| 5 | 2026-03-02 09:05 | 2026-03-03 22:55 | -3.00 | -2.98 | -0.02 | -2.96 | -0.92 | 1.12 | 23:14->01:00 (106m) |
+
+### 1.5 `DAX_NoSL` Volatility Regime Terciles (`Daily ATR(14)%` [t-1] — Diagnostic Only, No New Filter)
+
+| Regime | ATR14%_Range | Trades | WR% | Avg_Net_bps | PF | Sum_Ret% | Worst_Trade% | Avg_MAE% | Worst_MAE% |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Low Vol (T1) | <= 1.34% | 79 | 63.29 | 17.47 | 1.42 | 13.80 | -5.20 | -0.90 | -5.35 |
+| Mid Vol (T2) | 1.34%–1.87% | 79 | 62.03 | 14.59 | 1.29 | 11.52 | -4.09 | -1.19 | -4.26 |
+| High Vol (T3) | > 1.87% | 79 | 67.09 | 80.36 | 2.86 | 63.48 | -3.68 | -1.38 | -5.75 |
 
 ![DAX Tail-Risk & Stop Comparison](dax_tail_risk_sl.png)
 

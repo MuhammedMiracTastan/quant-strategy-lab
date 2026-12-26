@@ -13,8 +13,14 @@ with zero double-counting of grid centers):
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
+from typing import Sequence
 
+import numpy as np
 import pandas as pd
+from scipy import stats
+
+EULER_GAMMA: float = 0.5772156649015329
 
 
 @dataclass(frozen=True)
@@ -150,3 +156,225 @@ def build_variant_inventory_df() -> pd.DataFrame:
         }
     )
     return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------
+# Probabilistic Sharpe Ratio (PSR), Deflated Sharpe Ratio (DSR) & BH-FDR
+# Reference: Bailey & López de Prado (2014), JPM / SSRN 2460551
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PSRResult:
+    """Probabilistic Sharpe Ratio evaluated on non-annualized per-observation scale."""
+
+    sr_hat: float
+    sr_benchmark: float
+    sigma_sr: float
+    z_stat: float
+    psr: float
+    skew: float
+    kurt_pearson: float
+    t_obs: int
+
+
+@dataclass(frozen=True)
+class DSRResult:
+    """Deflated Sharpe Ratio evaluated on non-annualized per-observation scale."""
+
+    sr_hat: float
+    sr_0: float
+    sigma_sr: float
+    z_stat: float
+    psr_0: float
+    dsr: float
+    skew: float
+    kurt_pearson: float
+    t_obs: int
+    n_trials: int
+    var_sr: float
+
+
+def compute_return_moments(returns: np.ndarray | Sequence[float]) -> tuple[float, float, float, int]:
+    """Return ``(sr_hat, skew, kurt_pearson, T)`` on non-annualized per-observation scale.
+
+    ``kurt_pearson`` is raw (non-excess) kurtosis where Normal = ``3.0``
+    (``scipy.stats.kurtosis(..., fisher=False)``).
+    """
+    r = np.asarray(returns, dtype=np.float64)
+    r = r[np.isfinite(r)]
+    t_obs = int(r.size)
+    if t_obs < 2:
+        return 0.0, 0.0, 3.0, t_obs
+
+    std_r = float(np.std(r, ddof=1))
+    if std_r <= 0.0:
+        return 0.0, 0.0, 3.0, t_obs
+
+    sr_hat = float(np.mean(r) / std_r)
+    skew = float(stats.skew(r, bias=True))
+    kurt_pearson = float(stats.kurtosis(r, fisher=False, bias=True))
+    if not math.isfinite(skew):
+        skew = 0.0
+    if not math.isfinite(kurt_pearson):
+        kurt_pearson = 3.0
+    return sr_hat, skew, kurt_pearson, t_obs
+
+
+def compute_psr_from_stats(
+    sr_hat: float,
+    t_obs: int,
+    skew: float = 0.0,
+    kurt_pearson: float = 3.0,
+    sr_benchmark: float = 0.0,
+) -> PSRResult:
+    """Compute Bailey & López de Prado (2014) PSR from per-observation moments.
+
+    Uses raw Pearson kurtosis (Normal = ``3.0``):
+        sigma_sr = sqrt((1 - skew * sr_hat + ((kurt_pearson - 1) / 4) * sr_hat^2) / (T - 1))
+    """
+    if t_obs <= 1:
+        return PSRResult(
+            sr_hat=float(sr_hat),
+            sr_benchmark=float(sr_benchmark),
+            sigma_sr=float("inf"),
+            z_stat=0.0,
+            psr=0.5,
+            skew=float(skew),
+            kurt_pearson=float(kurt_pearson),
+            t_obs=int(t_obs),
+        )
+
+    sr = float(sr_hat)
+    sk = float(skew)
+    kp = float(kurt_pearson)
+    sb = float(sr_benchmark)
+
+    denom_var = max(1.0 - sk * sr + ((kp - 1.0) / 4.0) * (sr * sr), 1e-12)
+    sigma_sr = math.sqrt(denom_var / (float(t_obs) - 1.0))
+    z_stat = (sr - sb) / sigma_sr
+    psr = float(stats.norm.cdf(z_stat))
+
+    return PSRResult(
+        sr_hat=sr,
+        sr_benchmark=sb,
+        sigma_sr=sigma_sr,
+        z_stat=z_stat,
+        psr=psr,
+        skew=sk,
+        kurt_pearson=kp,
+        t_obs=int(t_obs),
+    )
+
+
+def compute_psr(
+    returns: np.ndarray | Sequence[float],
+    sr_benchmark: float = 0.0,
+) -> PSRResult:
+    """Compute PSR directly from a per-observation return array."""
+    sr_hat, skew, kurt_pearson, t_obs = compute_return_moments(returns)
+    return compute_psr_from_stats(
+        sr_hat=sr_hat,
+        t_obs=t_obs,
+        skew=skew,
+        kurt_pearson=kurt_pearson,
+        sr_benchmark=sr_benchmark,
+    )
+
+
+def compute_expected_max_sr(n_trials: int, var_sr: float) -> float:
+    """Expected maximum non-annualized Sharpe ratio across ``n_trials`` null trials.
+
+    Returns ``0.0`` when ``n_trials <= 1`` or ``var_sr <= 0.0``.
+    """
+    n = int(n_trials)
+    v = float(var_sr)
+    if n <= 1 or v <= 0.0:
+        return 0.0
+    z1 = float(stats.norm.ppf(1.0 - 1.0 / float(n)))
+    z2 = float(stats.norm.ppf(1.0 - 1.0 / (float(n) * math.e)))
+    return float(math.sqrt(v) * ((1.0 - EULER_GAMMA) * z1 + EULER_GAMMA * z2))
+
+
+def compute_dsr_from_stats(
+    sr_hat: float,
+    t_obs: int,
+    skew: float,
+    kurt_pearson: float,
+    n_trials: int,
+    var_sr: float,
+) -> DSRResult:
+    """Compute Deflated Sharpe Ratio from per-observation moments and trial variance."""
+    sr_0 = compute_expected_max_sr(n_trials=n_trials, var_sr=var_sr)
+    psr_0_res = compute_psr_from_stats(
+        sr_hat=sr_hat,
+        t_obs=t_obs,
+        skew=skew,
+        kurt_pearson=kurt_pearson,
+        sr_benchmark=0.0,
+    )
+    dsr_res = compute_psr_from_stats(
+        sr_hat=sr_hat,
+        t_obs=t_obs,
+        skew=skew,
+        kurt_pearson=kurt_pearson,
+        sr_benchmark=sr_0,
+    )
+    return DSRResult(
+        sr_hat=dsr_res.sr_hat,
+        sr_0=sr_0,
+        sigma_sr=dsr_res.sigma_sr,
+        z_stat=dsr_res.z_stat,
+        psr_0=psr_0_res.psr,
+        dsr=dsr_res.psr,
+        skew=dsr_res.skew,
+        kurt_pearson=dsr_res.kurt_pearson,
+        t_obs=dsr_res.t_obs,
+        n_trials=int(n_trials),
+        var_sr=float(var_sr),
+    )
+
+
+def compute_dsr(
+    returns: np.ndarray | Sequence[float],
+    n_trials: int,
+    var_sr: float,
+) -> DSRResult:
+    """Compute Deflated Sharpe Ratio directly from a per-observation return array."""
+    sr_hat, skew, kurt_pearson, t_obs = compute_return_moments(returns)
+    return compute_dsr_from_stats(
+        sr_hat=sr_hat,
+        t_obs=t_obs,
+        skew=skew,
+        kurt_pearson=kurt_pearson,
+        n_trials=n_trials,
+        var_sr=var_sr,
+    )
+
+
+def benjamini_hochberg_fdr(p_values: np.ndarray | Sequence[float]) -> np.ndarray:
+    """Compute Benjamini-Hochberg step-up adjusted FDR q-values.
+
+    Applies ``q_(i) = min_{k >= i} min(1, (m / k) * p_(k))`` on the sorted
+    p-values and maps adjusted q-values back to the original input order.
+    """
+    p = np.asarray(p_values, dtype=np.float64)
+    if p.ndim != 1:
+        raise ValueError(f"p_values must be 1D, got shape {p.shape}.")
+    m = int(p.size)
+    if m == 0:
+        return np.empty(0, dtype=np.float64)
+    if not np.all(np.isfinite(p)) or np.any((p < 0.0) | (p > 1.0)):
+        raise ValueError("All p_values must be finite numbers between 0 and 1.")
+
+    order = np.argsort(p, kind="mergesort")
+    p_sorted = p[order]
+    ranks = np.arange(1, m + 1, dtype=np.float64)
+    scaled = (float(m) / ranks) * p_sorted
+    # Cumulative minimum from right to left ensures monotonicity
+    q_sorted = np.minimum.accumulate(scaled[::-1])[::-1]
+    q_sorted = np.clip(q_sorted, 0.0, 1.0)
+
+    q = np.empty(m, dtype=np.float64)
+    q[order] = q_sorted
+    return q
