@@ -1,6 +1,14 @@
 # Quant Strategy Lab — Forensic M1 Audit & Hybrid C++20 / Numba Backtest Engine
 
-A systematic M1 backtesting and forensic research laboratory testing three popular retail/social-media market anomalies across **11,292,415 real 1-minute Bid+Ask bars (2016–2026)** from Dukascopy under strict zero-look-ahead, DST-aware broker time, conservative Bid/Ask fills, and Bonferroni multiple-testing adjustment — powered by a **drop-in C++20 (`pybind11`) / Numba / Python** simulation engine checked to **`atol=1e-12` numerical parity**.
+A systematic M1 backtesting and forensic research laboratory testing three popular retail/social-media market anomalies across **11,292,415 real 1-minute Bid+Ask bars (2016–2026)** from Dukascopy under strict zero-look-ahead, DST-aware broker time, conservative Bid/Ask fills, and Bonferroni multiple-testing adjustment — powered by a **drop-in C++20 (`pybind11` + `std::jthread`) / Numba / Python** simulation engine checked to **`atol=1e-12` numerical parity**.
+
+```mermaid
+flowchart LR
+    A["Dukascopy Bi5 (Bid + Ask M1)"] --> B["Causal UTC Parquet (Zero bfill)"]
+    B --> C["Bid-Side Signals (shift(1), Europe/Athens)"]
+    C --> D["C++20 Engine (SWAR Core + std::jthread Batch)"]
+    D --> E["Forensic Analytics (DSR / BH-FDR / Block Bootstrap)"]
+```
 
 ---
 
@@ -97,18 +105,43 @@ Pairing `DAX Turnaround Tuesday` with `Gold V3` yields negative-to-near-zero dai
 
 ## Hybrid Engine Architecture & Benchmark
 
-The simulation kernel accepts **only flat contiguous NumPy arrays (Bid + Ask OHLC) and cost scalars**, allowing `engine.simulator.run_simulation(..., backend="auto" | "cpp" | "numba" | "python")` to swap transparently between Python, Numba JIT, and a **zero-copy C++20 `pybind11` extension** (`engine._cpp_simulator`, GIL released, `MSVC 1944 /std:c++20 /O2 /LTCG /fp:precise`).
+The simulation kernel accepts **only flat contiguous NumPy arrays (Bid + Ask OHLC) and cost scalars**, allowing `engine.simulator.run_simulation(..., backend="auto" | "cpp" | "numba" | "python")` to swap transparently between Python, Numba JIT, and a **zero-copy C++20 `pybind11` extension** (`engine._cpp_simulator`, GIL released, `MSVC 1950 /std:c++20 /O2 /fp:precise /W4`, no `/fp:fast` or `-ffast-math`). Hot-path optimizations (SWAR 16-bar flat scan, lazy day-end equity, padded MTM bounds, zero-copy `py::capsule` transfer) are documented in [`benchmarks/cpp_optimization_notes.md`](benchmarks/cpp_optimization_notes.md).
 
-### Aggregate Performance (`11,292,415` Real Bid+Ask M1 Bars)
+### 1. Single-Core Performance (`11,292,415` Real Bid+Ask M1 Bars)
 
-| Engine | Time (`11.29M` Bars) | Throughput (`M bars/s`) | Speedup vs. Python | Cold Start (`DEUIDXEUR` 3.36M) |
+| Engine | Time (`11.29M` Bars) | Throughput (`M bars/s`) | Speedup vs. Python | Speedup vs. Numba Warm | Cold Start (`DEUIDXEUR` 3.36M) |
+| --- | --- | --- | --- | --- | --- |
+| `Pure Python` *(200k-bar slice extrap.)* | `12,446.42 ms` | `0.91` | `1.00×` | `0.00×` | — |
+| `Numba JIT (Cold)` | `2,908.92 ms` | `3.88` | `4.28×` | `0.02×` | `2,872.3 ms` |
+| `Numba JIT (Warm, 5-run median)` | `47.66 ms` | `236.93` | `261.15×` | `1.00×` | — |
+| **`C++20 pybind11` (Warm, 5-run median)** | **`9.10 ms`** | **`1,240.45`** | **`1,367.21×`** | **`5.24×`** | **`2.7 ms` (`1,066.6×` faster)** |
+
+### 2. GIL-Free Multi-Core Batch Engine (`std::jthread`, `16` Logical Cores)
+
+- **60-Variant M1 Parameter Sweep** (`XAUUSD` `3,866,454` bars × `60` = `231,987,240` bar-evaluations, lock-free `alignas(64)` output slots):
+
+| Engine | Time (ms) | Throughput (`G bars/s`) | vs. Numba Seq | vs. C++20 `1T` |
 | --- | --- | --- | --- | --- |
-| `Pure Python` *(200k-bar slice extrap.)* | `32,362.42 ms` | `0.35` | `1.00×` | — |
-| `Numba JIT (Cold)` | `8,185.42 ms` | `1.38` | `3.95×` | `8,101.2 ms` |
-| `Numba JIT (Warm, 5-run median)` | **`112.57 ms`** | **`100.32`** | **`287.50×`** | — |
-| **`C++20 pybind11` (Warm, 5-run median)** | `132.11 ms` | `85.47` | `244.96×` | **`34.5 ms` (`234.9×` faster)** |
+| `Numba JIT (Seq, 1T)` | `899.69` | `0.26` | `1.00×` | `0.14×` |
+| `C++20 simulate_batch (1T)` | `127.96` | `1.81` | `7.03×` | `1.00×` |
+| **`C++20 simulate_batch (jthread, 16T)`** | **`21.52`** | **`10.78`** | **`41.80×`** | **`5.95×`** |
 
-- **Numerical Parity & Tests:** **`35 / 35` `pytest` tests passing**, covering exact side-aware Bid/Ask fills, OCO cancellation, SL-before-TP, causal `merge_bid_ask_day` (no `ffill`/`bfill`), `Max Underwater Duration` (including unrecovered tails), circular/moving `Block Bootstrap`, `PSR/DSR/BH-FDR/Breakeven Slippage`, multiple-testing inventory counts, zero-look-ahead perturbation checks, and **`atol=1e-12` numerical parity between C++20 and Numba across all 11.29M real Bid+Ask M1 bars**.
+- **10,000-Iteration Circular Block Bootstrap** (`block_size=5`, `T=2,817` real `XAUUSD` daily returns, deterministic per-iteration `SplitMix64` — `1T` vs `16T` bit-for-bit identical):
+
+| Engine | Time (ms) | vs. NumPy Vec | vs. C++20 `1T` |
+| --- | --- | --- | --- |
+| `Python / NumPy (Vec)` | `880.89` | `1.00×` | `0.04×` |
+| `C++20 block_bootstrap_batch (1T)` | `33.72` | `26.12×` | `1.00×` |
+| **`C++20 block_bootstrap_batch (jthread, 16T)`** | **`6.60`** | **`133.44×`** | **`5.11×`** |
+
+- **Numerical Parity & Tests:** **`45 / 45` `pytest` tests passing** (`0` warnings), covering exact side-aware Bid/Ask fills, OCO cancellation, SL-before-TP, SWAR `16`-bar & quiet-bar tail boundaries (`n ∈ {0,1,15,16,17,31,32,33}`), causal `merge_bid_ask_day` (no `ffill`/`bfill`), `Max Underwater Duration`, circular/moving `Block Bootstrap`, `PSR/DSR/BH-FDR/Breakeven Slippage`, zero-look-ahead checks, `std::jthread` batch determinism, and **`atol=1e-12` numerical parity between C++20 and Numba across all 11.29M real Bid+Ask M1 bars**.
+
+### CI & Native C++20 Sanitizers
+
+- GitHub Actions workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) is configured (not yet executed on GitHub) with two jobs:
+  1. `build-and-test`: `ubuntu-latest` + `windows-latest` matrix (Python `3.12`), builds `_cpp_simulator`, verifies `HAS_CPP_BACKEND == True`, and runs `pytest -v` (real Parquet tests skip cleanly via `pytest.mark.skipif` when `data/parquet/` is absent).
+  2. `cpp-sanitizers`: `ubuntu-latest` compiles standalone [`cpp/tests/test_core_sanitizers.cpp`](cpp/tests/test_core_sanitizers.cpp) with `-Werror` under **ASan + UBSan** and **TSan** (verifying zero leaks, UB, or `std::jthread` data races).
+- **Local Verification:** `cpp/tests/test_core_sanitizers.cpp` was compiled and passed locally under `MSVC 1950 /std:c++20 /O2 /fp:precise /W4 /WX` (`0` warnings).
 
 ---
 
@@ -153,13 +186,14 @@ python benchmarks/bench_engines.py
 ### Repository Layout
 
 ```text
-cpp/            C++20 simulation kernel header & pybind11 bindings
+.github/        GitHub Actions CI matrix & native ASan/UBSan/TSan sanitizer workflow
+cpp/            C++20 SWAR simulation kernel, std::jthread batch engine, pybind11 bindings & native tests
 data/           Strict UTC Parquet loader & resumable Dukascopy Bid+Ask M1 fetcher
 engine/         DST timezone utils, cost model, backend dispatcher & compiled _cpp_simulator
 strategies/     Zero-look-ahead signal generators (Turnaround Tuesday, Channel Breakout, DRB OCO)
-analytics/      Metrics (incl. Max Underwater), Block Bootstrap MC, multiple-testing inventory & portfolio
+analytics/      Metrics (incl. Max Underwater), Block Bootstrap MC, DSR/BH-FDR & portfolio
 research/       Ask/spread audit, Gold deep dive, M1 validation, DAX tail-risk & final portfolio studies
-benchmarks/     Pure Python vs Numba (Cold/Warm) vs C++20 benchmark runner
-tests/          Synthetic unit tests, Bid/Ask TDD suite, look-ahead & 11.29M-bar C++20 parity tests
+benchmarks/     Pure Python vs Numba vs C++20 single-core/batch benchmark & optimization notes
+tests/          Synthetic unit tests, Bid/Ask TDD, batch determinism, look-ahead & 11.29M-bar parity tests
 reports/        Generated Markdown reports & PNG charts
 ```
