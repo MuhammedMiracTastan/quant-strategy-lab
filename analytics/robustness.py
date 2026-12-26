@@ -7,6 +7,7 @@ from typing import Callable
 
 import numpy as np
 import pandas as pd
+from scipy import optimize
 
 from analytics.metrics import compute_metrics
 from engine.costs import InstrumentCostSpec
@@ -237,4 +238,126 @@ def run_monte_carlo_block_bootstrap(
         seed=seed,
         block_size=block_size,
         circular=circular,
+    )
+
+
+@dataclass(frozen=True)
+class BreakevenSlippageResult:
+    """Extra one-way/round-trip slippage (bps) where net total return hits 0.0%."""
+
+    be_slip_side_bps: float
+    be_slip_rt_bps: float
+    linear_approx_side_bps: float
+    base_total_return: float
+    base_avg_net_bps: float
+    root_total_return: float
+    root_pf: float
+    eval_count: int
+
+
+def _pf_from_trade_returns(rets: np.ndarray) -> float:
+    if rets.size == 0:
+        return 0.0
+    wins = float(rets[rets > 0.0].sum())
+    losses = float(abs(rets[rets < 0.0].sum()))
+    if losses > 0.0:
+        return float(wins / losses)
+    return float("inf") if wins > 0.0 else 0.0
+
+
+def compute_breakeven_slippage(
+    arrays: dict[str, np.ndarray],
+    server_time: ServerTimeArrays,
+    signals: SignalArrays,
+    cost_spec: InstrumentCostSpec,
+    cost_multiplier: float = 1.0,
+    max_slip_bps: float = 5000.0,
+    xtol: float = 1e-4,
+) -> BreakevenSlippageResult:
+    """Solve for extra slippage (bps per side) where net total return equals 0.0%.
+
+    Real Ask spread, baseline slippage, baseline commission, and swap remain
+    fixed at ``cost_multiplier`` while incremental round-trip execution friction
+    ``2 * extra_bps_per_side`` is added on top of entry notional using the
+    production simulation engine.
+    """
+    eval_count = 0
+
+    def _run_extra(extra_side_bps: float) -> tuple[float, np.ndarray]:
+        nonlocal eval_count
+        eval_count += 1
+        extra_rt = 2.0 * float(extra_side_bps) * 1e-4
+        if cost_multiplier > 0.0:
+            adj_spec = InstrumentCostSpec(
+                symbol=cost_spec.symbol,
+                point_size=cost_spec.point_size,
+                spread_pts=cost_spec.spread_pts,
+                slippage_pts=cost_spec.slippage_pts,
+                commission=cost_spec.commission + extra_rt / float(cost_multiplier),
+                swap_long_daily=cost_spec.swap_long_daily,
+                swap_short_daily=cost_spec.swap_short_daily,
+                swap_3x_weekday=cost_spec.swap_3x_weekday,
+            )
+            eff_mult = float(cost_multiplier)
+        else:
+            adj_spec = InstrumentCostSpec(
+                symbol=cost_spec.symbol,
+                point_size=cost_spec.point_size,
+                spread_pts=0.0,
+                slippage_pts=0.0,
+                commission=extra_rt,
+                swap_long_daily=0.0,
+                swap_short_daily=0.0,
+                swap_3x_weekday=cost_spec.swap_3x_weekday,
+            )
+            eff_mult = 1.0
+
+        sim = run_simulation(arrays, server_time, signals, adj_spec, cost_multiplier=eff_mult)
+        tot_ret = float(sim.daily_equity.iloc[-1] - 1.0) if not sim.daily_equity.empty else 0.0
+        rets = (
+            np.asarray(sim.trades["net_return"], dtype=np.float64)
+            if len(sim.trades) > 0
+            else np.empty(0, dtype=np.float64)
+        )
+        return tot_ret, rets
+
+    base_ret, base_rets = _run_extra(0.0)
+    base_avg_bps = float(np.mean(base_rets) * 10_000.0) if base_rets.size > 0 else 0.0
+    lin_side_bps = max(0.0, base_avg_bps / 2.0)
+
+    if base_rets.size == 0 or base_ret <= 0.0:
+        return BreakevenSlippageResult(
+            be_slip_side_bps=0.0,
+            be_slip_rt_bps=0.0,
+            linear_approx_side_bps=0.0,
+            base_total_return=base_ret,
+            base_avg_net_bps=base_avg_bps,
+            root_total_return=base_ret,
+            root_pf=_pf_from_trade_returns(base_rets),
+            eval_count=eval_count,
+        )
+
+    hi = max(10.0, min(float(max_slip_bps), max(base_avg_bps * 1.25, 10.0)))
+    hi_ret, _ = _run_extra(hi)
+    while hi_ret > 0.0 and hi < float(max_slip_bps):
+        hi = min(hi * 2.0, float(max_slip_bps))
+        hi_ret, _ = _run_extra(hi)
+
+    if hi_ret > 0.0:
+        root_side = float(hi)
+    else:
+        root_side = float(
+            optimize.brentq(lambda x: _run_extra(x)[0], 0.0, hi, xtol=xtol, rtol=1e-6)
+        )
+
+    root_ret, root_rets = _run_extra(root_side)
+    return BreakevenSlippageResult(
+        be_slip_side_bps=root_side,
+        be_slip_rt_bps=2.0 * root_side,
+        linear_approx_side_bps=lin_side_bps,
+        base_total_return=base_ret,
+        base_avg_net_bps=base_avg_bps,
+        root_total_return=root_ret,
+        root_pf=_pf_from_trade_returns(root_rets),
+        eval_count=eval_count,
     )
