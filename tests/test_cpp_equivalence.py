@@ -190,10 +190,42 @@ def test_cpp_extended_be_lock_and_stagnant_timeout() -> None:
 @pytest.mark.parametrize(
     "symbol,parquet_name,strategy_kind",
     [
-        ("DEUIDXEUR", "DEUIDXEUR_M1.parquet", "dax"),
-        ("XAUUSD", "XAUUSD_M1.parquet", "gold_h1"),
-        ("XAUUSD", "XAUUSD_M1.parquet", "gold_v3"),
-        ("USDJPY", "USDJPY_M1.parquet", "usdjpy"),
+        pytest.param(
+            "DEUIDXEUR",
+            "DEUIDXEUR_M1.parquet",
+            "dax",
+            marks=pytest.mark.skipif(
+                not (Path("data/parquet") / "DEUIDXEUR_M1.parquet").exists(),
+                reason="Real Dukascopy Parquet dataset not present in checkout",
+            ),
+        ),
+        pytest.param(
+            "XAUUSD",
+            "XAUUSD_M1.parquet",
+            "gold_h1",
+            marks=pytest.mark.skipif(
+                not (Path("data/parquet") / "XAUUSD_M1.parquet").exists(),
+                reason="Real Dukascopy Parquet dataset not present in checkout",
+            ),
+        ),
+        pytest.param(
+            "XAUUSD",
+            "XAUUSD_M1.parquet",
+            "gold_v3",
+            marks=pytest.mark.skipif(
+                not (Path("data/parquet") / "XAUUSD_M1.parquet").exists(),
+                reason="Real Dukascopy Parquet dataset not present in checkout",
+            ),
+        ),
+        pytest.param(
+            "USDJPY",
+            "USDJPY_M1.parquet",
+            "usdjpy",
+            marks=pytest.mark.skipif(
+                not (Path("data/parquet") / "USDJPY_M1.parquet").exists(),
+                reason="Real Dukascopy Parquet dataset not present in checkout",
+            ),
+        ),
     ],
 )
 def test_cpp_real_11y_equivalence(symbol: str, parquet_name: str, strategy_kind: str) -> None:
