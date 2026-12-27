@@ -1,7 +1,7 @@
-# C++20 Single-Core Hot-Path Optimization Notes (AŞAMA 1)
+# C++20 Single-Core Hot-Path Optimization Notes (Stage 1)
 
 ## 1. Environment & Compiler Discipline
-- **CPU:** AMD64 Family 25 Model 80 (16 logical cores; single-threaded measurements in AŞAMA 1)
+- **CPU:** AMD64 Family 25 Model 80 (16 logical cores; single-threaded measurements in Stage 1)
 - **Compiler:** `MSVC 1950` (Visual Studio Community 18, `VC\Tools\MSVC\14.50.35717`)
 - **Flags (Windows / MSVC):** `/O2 /Ob2 /Oi /Ot /fp:precise /W4 /external:anglebrackets /external:W0 /EHsc` (`/std:c++20` via `cxx_std=20`)
 - **Flags (Linux / GCC-Clang):** `-O3 -fno-fast-math -Wall -Wextra -Wpedantic` (`-std=c++20` via `cxx_std=20`)

@@ -15,47 +15,47 @@ strategy(
 )
 
 // ============================================================================
-// 1. AYARLAR (INPUTS)
+// 1. INPUTS
 // ============================================================================
-string GRP_STRAT = "1 · Strateji & İkili Plan"
-string execMode  = input.string("Plan B (2x ATR14)", "Emir Yürütme Modu", options = ["Plan A (No SL)", "Plan B (2x ATR14)"], group = GRP_STRAT)
-int    smaLen    = input.int(40, "Daily SMA Periyodu [t-1]", minval = 1, maxval = 200, group = GRP_STRAT)
-int    atrLen    = input.int(14, "Daily ATR Periyodu [t-1]", minval = 1, maxval = 100, group = GRP_STRAT)
-float  atrMult   = input.float(2.0, "Plan B Stop Çarpanı (× Daily ATR)", minval = 0.5, maxval = 10.0, step = 0.25, group = GRP_STRAT)
-string atrMethod = input.string("SMA (Python Parite)", "Günlük ATR Yöntemi", options = ["SMA (Python Parite)", "RMA (Wilder)"], group = GRP_STRAT)
+string GRP_STRAT = "1 · Strategy & Dual Plan"
+string execMode  = input.string("Plan B (2x ATR14)", "Execution Mode", options = ["Plan A (No SL)", "Plan B (2x ATR14)"], group = GRP_STRAT)
+int    smaLen    = input.int(40, "Daily SMA Period [t-1]", minval = 1, maxval = 200, group = GRP_STRAT)
+int    atrLen    = input.int(14, "Daily ATR Period [t-1]", minval = 1, maxval = 100, group = GRP_STRAT)
+float  atrMult   = input.float(2.0, "Plan B Stop Multiplier (× Daily ATR)", minval = 0.5, maxval = 10.0, step = 0.25, group = GRP_STRAT)
+string atrMethod = input.string("SMA (Python Parity)", "Daily ATR Method", options = ["SMA (Python Parity)", "RMA (Wilder)"], group = GRP_STRAT)
 
-string GRP_TIME  = "2 · Seans & Broker Zamanı (Europe/Athens DST)"
+string GRP_TIME  = "2 · Session & Broker Time (Europe/Athens DST)"
 string serverTz  = input.string("Europe/Athens", "Broker Server Timezone", group = GRP_TIME)
-int    entryHour = input.int(9,  "Pazartesi Giriş Saati", minval = 0, maxval = 23, group = GRP_TIME)
-int    entryMin  = input.int(5,  "Pazartesi Giriş Dakikası", minval = 0, maxval = 59, group = GRP_TIME)
-int    exitHour  = input.int(22, "Salı Çıkış Saati (EOD)", minval = 0, maxval = 23, group = GRP_TIME)
-int    exitMin   = input.int(55, "Salı Çıkış Dakikası (EOD)", minval = 0, maxval = 59, group = GRP_TIME)
+int    entryHour = input.int(9,  "Monday Entry Hour", minval = 0, maxval = 23, group = GRP_TIME)
+int    entryMin  = input.int(5,  "Monday Entry Minute", minval = 0, maxval = 59, group = GRP_TIME)
+int    exitHour  = input.int(22, "Tuesday Exit Hour (EOD)", minval = 0, maxval = 23, group = GRP_TIME)
+int    exitMin   = input.int(55, "Tuesday Exit Minute (EOD)", minval = 0, maxval = 59, group = GRP_TIME)
 
-string GRP_MT5   = "3 · MT5 Lot & Hesap Ayarları"
-string acctCurr  = input.string("USD", "Hesap Para Birimi", options = ["USD", "EUR"], group = GRP_MT5)
-float  acctBal   = input.float(10000.0, "Hesap Bakiyesi", minval = 100.0, step = 500.0, group = GRP_MT5)
-float  riskPct   = input.float(0.5, "Plan B Risk Yüzdesi (%)", minval = 0.05, maxval = 5.0, step = 0.05, group = GRP_MT5)
-float  contractSz = input.float(1.0, "GER40.cash Kontrat Büyüklüğü (EUR/puan/lot)", minval = 0.01, step = 0.1, group = GRP_MT5)
-float  lotStep   = input.float(0.01, "MT5 Lot Adımı", minval = 0.001, step = 0.01, group = GRP_MT5)
-string fxSymbol  = input.string("FX:EURUSD", "Canlı EUR/USD Sembolü", group = GRP_MT5)
-float  fxManual  = input.float(1.08, "Yedek EUR/USD Kuru (veri boşsa)", minval = 0.5, maxval = 2.0, step = 0.01, group = GRP_MT5)
+string GRP_MT5   = "3 · MT5 Lot & Account Settings"
+string acctCurr  = input.string("USD", "Account Currency", options = ["USD", "EUR"], group = GRP_MT5)
+float  acctBal   = input.float(10000.0, "Account Balance", minval = 100.0, step = 500.0, group = GRP_MT5)
+float  riskPct   = input.float(0.5, "Plan B Risk Percent (%)", minval = 0.05, maxval = 5.0, step = 0.05, group = GRP_MT5)
+float  contractSz = input.float(1.0, "GER40.cash Contract Size (EUR/pt/lot)", minval = 0.01, step = 0.1, group = GRP_MT5)
+float  lotStep   = input.float(0.01, "MT5 Lot Step", minval = 0.001, step = 0.01, group = GRP_MT5)
+string fxSymbol  = input.string("FX:EURUSD", "Live EUR/USD Symbol", group = GRP_MT5)
+float  fxManual  = input.float(1.08, "Fallback EUR/USD Rate (if feed empty)", minval = 0.5, maxval = 2.0, step = 0.01, group = GRP_MT5)
 
-string GRP_UI    = "4 · Görsel Terminal & HUD"
-bool   showBoxes     = input.bool(true, "İşlem Kutularını Çiz (Risk / Kâr)", group = GRP_UI)
-bool   showHistRef1  = input.bool(false, "Geçmişte 1.5R Ref Göster", group = GRP_UI)
-bool   showLabels    = input.bool(true, "Grafik Etiketlerini Göster", group = GRP_UI)
-bool   showBgTint    = input.bool(true, "Pazartesi Giriş Penceresi Vurgusu", group = GRP_UI)
-bool   showPriceHud  = input.bool(true, "Sağ Üst: FİYAT PANELİ", group = GRP_UI)
-bool   showChecklist = input.bool(true, "Sağ Alt: Checklist Paneli", group = GRP_UI)
-int    rightExtBars  = input.int(6, "Aktif Kutu Sağ Uzatma (Bar)", minval = 1, maxval = 30, group = GRP_UI)
-float  refR1         = input.float(1.5, "Referans Çizgisi 1 (R)", minval = 0.5, maxval = 10.0, step = 0.5, group = GRP_UI)
-float  refR2         = input.float(2.0, "Referans Çizgisi 2 (R)", minval = 1.0, maxval = 15.0, step = 0.5, group = GRP_UI)
+string GRP_UI    = "4 · Visual Terminal & HUD"
+bool   showBoxes     = input.bool(true, "Draw Trade Boxes (Risk / Profit)", group = GRP_UI)
+bool   showHistRef1  = input.bool(false, "Show 1.5R Ref on Past Trades", group = GRP_UI)
+bool   showLabels    = input.bool(true, "Show Chart Labels", group = GRP_UI)
+bool   showBgTint    = input.bool(true, "Highlight Monday Entry Window", group = GRP_UI)
+bool   showPriceHud  = input.bool(true, "Top Right: Price Panel", group = GRP_UI)
+bool   showChecklist = input.bool(true, "Bottom Right: Checklist Panel", group = GRP_UI)
+int    rightExtBars  = input.int(6, "Active Box Right Extension (Bars)", minval = 1, maxval = 30, group = GRP_UI)
+float  refR1         = input.float(1.5, "Reference Line 1 (R)", minval = 0.5, maxval = 10.0, step = 0.5, group = GRP_UI)
+float  refR2         = input.float(2.0, "Reference Line 2 (R)", minval = 1.0, maxval = 15.0, step = 0.5, group = GRP_UI)
 
 bool usePlanBExec = execMode == "Plan B (2x ATR14)"
 bool validTf      = timeframe.isintraday
 
 // ============================================================================
-// 2. ZAMAN DİLİMİ & TAKVİM (Europe/Athens — EET/EEST DST Uyumlu)
+// 2. TIMEZONE & CALENDAR (Europe/Athens — EET/EEST DST-Aware)
 // ============================================================================
 int srvYear = year(time, serverTz)
 int srvMon  = month(time, serverTz)
@@ -81,20 +81,20 @@ int exitMod  = exitHour * 60 + exitMin     // 22:55 -> 1375
 bool isNewDay = bar_index == 0 or srvDateId != srvDateId[1]
 bool isMon    = srvDow == dayofweek.monday
 bool isTue    = srvDow == dayofweek.tuesday
-// Python wd >= 2 karşılığı: Çarşamba (4), Perşembe (5), Cuma (6), Cumartesi (7), Pazar (1)
+// Equivalent to Python wd >= 2: Wed (4), Thu (5), Fri (6), Sat (7), Sun (1)
 bool isHolidayFallbackDay = srvDow == dayofweek.wednesday or srvDow == dayofweek.thursday or srvDow == dayofweek.friday or srvDow == dayofweek.saturday or srvDow == dayofweek.sunday
 
 string dowLabel = switch srvDow
-    dayofweek.monday    => "PZT"
-    dayofweek.tuesday   => "SAL"
-    dayofweek.wednesday => "ÇAR"
-    dayofweek.thursday  => "PER"
-    dayofweek.friday    => "CUM"
-    dayofweek.saturday  => "CMT"
-    => "PAZ"
+    dayofweek.monday    => "MON"
+    dayofweek.tuesday   => "TUE"
+    dayofweek.wednesday => "WED"
+    dayofweek.thursday  => "THU"
+    dayofweek.friday    => "FRI"
+    dayofweek.saturday  => "SAT"
+    => "SUN"
 
 // ============================================================================
-// 3. SIFIR LOOK-AHEAD GÜNLÜK GÖSTERGELER (shift(1) + barmerge.lookahead_off)
+// 3. ZERO LOOK-AHEAD DAILY INDICATORS (shift(1) + barmerge.lookahead_off)
 // ============================================================================
 f_dailyIndicators() =>
     float trVal   = ta.tr(true)
@@ -114,9 +114,9 @@ f_dailyIndicators() =>
 
 int   hShift   = barstate.isrealtime ? 0 : 1
 float dailySma = rawSmaD[hShift]
-float dailyAtr = atrMethod == "SMA (Python Parite)" ? rawAtrSmaD[hShift] : rawAtrRmaD[hShift]
+float dailyAtr = atrMethod == "SMA (Python Parity)" ? rawAtrSmaD[hShift] : rawAtrRmaD[hShift]
 
-// Canlı EUR/USD kuru (USD hesaplarda GER40.cash EUR puanını USD'ye çevirmek için)
+// Live EUR/USD rate (converts EUR-quoted GER40.cash point value to USD)
 float eurUsdSec = request.security(
     fxSymbol,
     "60",
@@ -129,7 +129,7 @@ float fxRate   = acctCurr == "EUR" ? 1.0 : (fxLiveOk ? eurUsdSec : fxManual)
 float ptValUsd = contractSz * fxRate
 
 // ============================================================================
-// 4. YARDIMCI FONKSİYONLAR (MT5 LOT & FORMATLAMA)
+// 4. HELPER FUNCTIONS (MT5 LOT & FORMATTING)
 // ============================================================================
 f_floorLot(float rawLot, float step) =>
     step > 0.0 and rawLot > 0.0 ? math.floor(rawLot / step) * step : 0.0
@@ -156,19 +156,19 @@ f_fmtCountdown(bool inTrade, int dDow, int dMod, int targetMod) =>
     if inTrade
         if dDow == dayofweek.monday
             int remMon = (1440 - dMod) + targetMod
-            res := str.tostring(int(math.floor(remMon / 60))) + "s " + str.tostring(remMon % 60) + "dk"
+            res := str.tostring(int(math.floor(remMon / 60))) + "h " + str.tostring(remMon % 60) + "m"
         else if dDow == dayofweek.tuesday
             int remTue = math.max(0, targetMod - dMod)
-            res := str.tostring(int(math.floor(remTue / 60))) + "s " + str.tostring(remTue % 60) + "dk"
+            res := str.tostring(int(math.floor(remTue / 60))) + "h " + str.tostring(remTue % 60) + "m"
         else
-            res := "ACİL KAPAT"
+            res := "CLOSE NOW"
     else if dDow == dayofweek.monday and dMod < entryMod
         int waitM = entryMod - dMod
-        res := "Girişe " + str.tostring(int(math.floor(waitM / 60))) + "s " + str.tostring(waitM % 60) + "dk"
+        res := "Entry in " + str.tostring(int(math.floor(waitM / 60))) + "h " + str.tostring(waitM % 60) + "m"
     res
 
 // ============================================================================
-// 5. DURUM MAKİNESİ, GİRİŞ/ÇIKIŞ & İKİLİ PLAN (PLAN A / PLAN B)
+// 5. STATE MACHINE, ENTRY/EXIT & DUAL PLAN (PLAN A / PLAN B)
 // ============================================================================
 var bool  monUsed          = false
 var bool  planAActive      = false
@@ -184,7 +184,7 @@ var float activePlanBRisk  = 0.0
 var float activePlanALot   = 0.0
 var float activePeakPx     = na
 
-// Grafik çizim nesneleri (aktif işlem için canlı güncellenir)
+// Chart drawing objects (updated live for active trade)
 var box   curRiskBox   = na
 var box   curProfitBox = na
 var line  curEntryLine = na
@@ -199,19 +199,19 @@ if isNewDay
         monUsed := false
         planBStoppedWeek := false
 
-// Pazartesi 09:05+ ve SMA(40) altına ilk iniş (sıfır look-ahead)
+// Monday 09:05+ and first move below completed Daily SMA(40) (zero look-ahead)
 bool prevSameMonBelow = not isNewDay and isMon and srvMod[1] >= entryMod and not na(dailySma) and close[1] < dailySma
 bool priceBelowSma    = not na(dailySma) and (open < dailySma or close < dailySma or prevSameMonBelow)
 bool canEnterMon      = validTf and isMon and srvMod >= entryMod and not monUsed and not na(dailySma) and not na(dailyAtr) and dailyAtr > 0.0
 bool entrySignal      = canEnterMon and priceBelowSma and strategy.position_size == 0
 
-// Çıkış koşulları: Salı 22:55 EOD (time_close bazlı hassas eşleşme) veya Holiday Fallback
+// Exit rules: Tuesday 22:55 EOD (time_close aware) or Holiday Fallback
 bool tueEodBarReached = isTue and (srvMod >= exitMod or clsMod >= exitMod or clsDateId > srvDateId)
 bool tueEodExit       = validTf and tueEodBarReached and (strategy.position_size > 0 or planAActive or planBActive)
 bool holidayExit      = validTf and isHolidayFallbackDay and (strategy.position_size > 0 or planAActive or planBActive)
 bool timeExitSignal   = tueEodExit or holidayExit
 
-// Yeni Pazartesi Long girişi
+// New Monday Long entry
 if entrySignal
     float estEntry = close
     float riskPts  = atrMult * dailyAtr
@@ -234,13 +234,13 @@ if entrySignal
     activePlanALot   := lotA
     activePeakPx     := high
 
-    // Seçili yürütme moduna göre strategy emri gönder
+    // Submit strategy order according to selected execution mode
     float execQty = usePlanBExec ? math.max(lotStep, lotB) : math.max(lotStep, lotA)
     strategy.entry("TT_LONG", strategy.long, qty = execQty, comment = usePlanBExec ? "TT_LONG_B" : "TT_LONG_A")
     if usePlanBExec
         strategy.exit("PLAN_B_SL", from_entry = "TT_LONG", stop = slPx, comment_loss = "PLAN_B_SL")
 
-    // Görsel işlem kutuları ve etiketler
+    // Visual trade boxes and labels
     if showBoxes
         float topInit = math.max(r1Px, high)
         curRiskBox   := box.new(bar_index, estEntry, bar_index + rightExtBars, slPx, border_color = color.new(#f23645, 45), bgcolor = color.new(#f23645, 84))
@@ -252,25 +252,25 @@ if entrySignal
     if showLabels
         float slPctEntry = (riskPts / estEntry) * 100.0
         curEntryLbl := label.new(bar_index, estEntry, "ENTRY " + str.tostring(estEntry, "0.0") + " [TT MON]", style = label.style_label_right, color = #2962ff, textcolor = color.white, size = size.tiny)
-        curSlLbl    := label.new(bar_index, slPx,     str.tostring(atrMult, "0.#") + "xATR SL " + str.tostring(slPx, "0.0") + " (-%" + str.tostring(slPctEntry, "0.00") + ")", style = label.style_label_right, color = #f23645, textcolor = color.white, size = size.tiny)
+        curSlLbl    := label.new(bar_index, slPx,     str.tostring(atrMult, "0.#") + "xATR SL " + str.tostring(slPx, "0.0") + " (-" + str.tostring(slPctEntry, "0.00") + "%)", style = label.style_label_right, color = #f23645, textcolor = color.white, size = size.tiny)
         curRef1Lbl  := label.new(bar_index, r1Px,     str.tostring(refR1, "0.0") + "R REF " + str.tostring(r1Px, "0.0"), style = label.style_label_right, color = #089981, textcolor = color.white, size = size.tiny)
 
-    // Detaylı Giriş Alarmı
+    // Entry alert
     float slPctMsg = (riskPts / estEntry) * 100.0
     string entryMsg = "DAX TT V1 · LONG ENTRY [" + execMode + "]\n"
-    entryMsg += "Fiyat: " + str.tostring(estEntry, "0.0") + " | SMA40[t-1]: " + str.tostring(dailySma, "0.0") + "\n"
-    entryMsg += "Plan B SL (" + str.tostring(atrMult, "0.#") + "xATR14): " + str.tostring(slPx, "0.0") + " (-%" + str.tostring(slPctMsg, "0.00") + ")\n"
+    entryMsg += "Price: " + str.tostring(estEntry, "0.0") + " | SMA40[t-1]: " + str.tostring(dailySma, "0.0") + "\n"
+    entryMsg += "Plan B SL (" + str.tostring(atrMult, "0.#") + "xATR14): " + str.tostring(slPx, "0.0") + " (-" + str.tostring(slPctMsg, "0.00") + "%)\n"
     entryMsg += "Plan B MT5 Lot: " + f_fmtLot(lotB) + " ($" + str.tostring(riskUsdB, "0.00") + ")\n"
     entryMsg += "Plan A MT5 Lot (1x): " + f_fmtLot(lotA) + " | FX: " + str.tostring(fxRate, "0.0000") + "\n"
-    entryMsg += "EOD Çıkış: Salı " + f_fmtHhMm(exitHour, exitMin) + " (" + serverTz + ")"
+    entryMsg += "EOD Exit: Tue " + f_fmtHhMm(exitHour, exitMin) + " (" + serverTz + ")"
     alert(entryMsg, alert.freq_once_per_bar_close)
 
-// Aktif işlem süresince Plan B SL izleme & kutu güncelleme
+// Track Plan B SL and update active drawings while in trade
 bool inAnyActive = planAActive or planBActive or strategy.position_size > 0
 if inAnyActive and not entrySignal and not na(activeEntryPx)
     activePeakPx := math.max(nz(activePeakPx, high), high)
 
-    // Plan B stop teması (gün içi muhafazakar kontrol)
+    // Plan B stop check (conservative intra-bar low test)
     if planBActive and not na(activePlanBSl) and low <= activePlanBSl
         planBActive      := false
         planBStoppedWeek := true
@@ -278,7 +278,7 @@ if inAnyActive and not entrySignal and not na(activeEntryPx)
             planBAlertSent := true
             float stopPct = ((activePlanBSl - activeEntryPx) / activeEntryPx) * 100.0
             string slMsg = "DAX TT V1 · PLAN B STOP HIT [" + str.tostring(atrMult, "0.#") + "xATR14]\n"
-            slMsg += "Giriş: " + str.tostring(activeEntryPx, "0.0") + " | Stop: " + str.tostring(activePlanBSl, "0.0") + " (%" + str.tostring(stopPct, "0.00") + ")\n"
+            slMsg += "Entry: " + str.tostring(activeEntryPx, "0.0") + " | Stop: " + str.tostring(activePlanBSl, "0.0") + " (" + str.tostring(stopPct, "0.00") + "%)\n"
             slMsg += "MT5 Lot: " + f_fmtLot(activePlanBLot) + " | Plan B Risk: -$" + str.tostring(activePlanBRisk, "0.00")
             alert(slMsg, alert.freq_once_per_bar)
         if showLabels
@@ -326,7 +326,7 @@ if inAnyActive and not entrySignal and not na(activeEntryPx)
             curSlLbl     := na
             curRef1Lbl   := na
 
-    // Aktif kutuları ve sağ etiketleri uzat (etiketler sağ fiyat eksenine taşmasın)
+    // Extend active boxes and labels (kept left of the right price axis)
     if showBoxes and not na(curRiskBox)
         int rightX = bar_index + rightExtBars
         float dynTop = math.max(activeEntryPx + refR1 * activeRiskPts, activePeakPx)
@@ -350,14 +350,14 @@ if inAnyActive and not entrySignal and not na(activeEntryPx)
             label.set_x(curRef1Lbl, bar_index)
             label.set_style(curRef1Lbl, label.style_label_right)
 
-// Plan B stop emrini açık tut
+// Keep Plan B stop order active
 if usePlanBExec and strategy.position_size > 0 and not na(activePlanBSl)
     strategy.exit("PLAN_B_SL", from_entry = "TT_LONG", stop = activePlanBSl, comment_loss = "PLAN_B_SL")
 
-// Zaman Çıkışı: Salı 22:55 EOD veya Holiday Fallback
+// Time Exit: Tuesday 22:55 EOD or Holiday Fallback
 if timeExitSignal
     string exitTag = holidayExit ? "HOLIDAY_EXIT" : "EOD_TUE_2255"
-    string exitUi  = holidayExit ? "HOLIDAY EXIT" : "EOD EXIT [SAL " + f_fmtHhMm(exitHour, exitMin) + "]"
+    string exitUi  = holidayExit ? "HOLIDAY EXIT" : "EOD EXIT [TUE " + f_fmtHhMm(exitHour, exitMin) + "]"
     float  exitPts = not na(activeEntryPx) ? (close - activeEntryPx) : 0.0
     float  exitPct = not na(activeEntryPx) and activeEntryPx > 0.0 ? (exitPts / activeEntryPx) * 100.0 : 0.0
     float  exitR   = not na(activeRiskPts) and activeRiskPts > 0.0 ? (exitPts / activeRiskPts) : 0.0
@@ -425,8 +425,8 @@ if timeExitSignal
     curRef1Lbl   := na
 
     string exitMsg = "DAX TT V1 · " + exitUi + "\n"
-    exitMsg += "Çıkış Fiyatı: " + str.tostring(close, "0.0") + " | Giriş: " + str.tostring(nz(activeEntryPx), "0.0") + "\n"
-    exitMsg += "Sonuç: " + (exitPts >= 0 ? "+" : "") + str.tostring(exitPts, "0.0") + " puan (%" + str.tostring(exitPct, "0.00") + " / " + str.tostring(exitR, "0.00") + "R)\n"
+    exitMsg += "Exit Price: " + str.tostring(close, "0.0") + " | Entry: " + str.tostring(nz(activeEntryPx), "0.0") + "\n"
+    exitMsg += "Result: " + (exitPts >= 0 ? "+" : "") + str.tostring(exitPts, "0.0") + " pts (" + str.tostring(exitPct, "0.00") + "% / " + str.tostring(exitR, "0.00") + "R)\n"
     exitMsg += "Plan B Lot: " + f_fmtLot(activePlanBLot) + " | Plan A Lot: " + f_fmtLot(activePlanALot)
     alert(exitMsg, alert.freq_once_per_bar_close)
 
@@ -434,7 +434,7 @@ if timeExitSignal
     planBActive  := false
     activePeakPx := na
 
-// Strateji flat olduğunda çizim referanslarını dondur (Plan A da kapalıysa)
+// Freeze drawing references once strategy is flat
 if usePlanBExec and strategy.position_size == 0 and not planAActive and not planBActive
     curRiskBox   := na
     curProfitBox := na
@@ -446,16 +446,16 @@ if usePlanBExec and strategy.position_size == 0 and not planAActive and not plan
     curRef1Lbl   := na
 
 // ============================================================================
-// 6. GRAFİK ÇİZGİLERİ & ARKA PLAN VURGUSU
+// 6. CHART PLOTS & BACKGROUND TINT
 // ============================================================================
 color smaCol = not na(dailySma) ? (close < dailySma ? #089981 : #ff9800) : color.gray
 plot(dailySma, title = "Daily SMA(40) [t-1]", color = smaCol, linewidth = 2)
 
 bool highlightMonWin = showBgTint and validTf and isMon and srvMod >= entryMod and not monUsed and not na(dailySma) and close < dailySma
-bgcolor(highlightMonWin ? color.new(#089981, 90) : na, title = "Pazartesi Giriş Penceresi")
+bgcolor(highlightMonWin ? color.new(#089981, 90) : na, title = "Monday Entry Window")
 
 // ============================================================================
-// 7. CANLI HUD PANELLERİ (Koyu Tema #131722 / #1e222d)
+// 7. LIVE HUD PANELS (Dark Theme #131722 / #1e222d)
 // ============================================================================
 color C_BG     = #131722
 color C_HEAD   = #1e222d
@@ -469,7 +469,7 @@ color C_GOLD   = #f5c542
 color C_BLUE   = #4fc3f7
 color C_ORANGE = #ff9800
 
-// Canlı önizleme hesaplamaları
+// Live preview calculations
 bool  isInExecTrade = strategy.position_size > 0
 bool  isTrackingAny = isInExecTrade or planAActive or planBActive
 float dispEntry     = isTrackingAny and not na(activeEntryPx) ? activeEntryPx : close
@@ -488,104 +488,104 @@ float livePts = isTrackingAny and not na(activeEntryPx) ? (close - activeEntryPx
 float livePct = isTrackingAny and not na(activeEntryPx) and activeEntryPx > 0.0 ? (livePts / activeEntryPx) * 100.0 : 0.0
 float liveR   = isTrackingAny and not na(activeRiskPts) and activeRiskPts > 0.0 ? (livePts / activeRiskPts) : 0.0
 
-// Durum rozeti
-string statusText = "BEKLEMEDE"
+// Status badge
+string statusText = "STANDBY"
 color  statusCol  = C_MUTED
 if not validTf
-    statusText := "5m / 15m AÇIN!"
+    statusText := "OPEN 5m / 15m!"
     statusCol  := C_RED
 else if isTrackingAny
     statusText := "LONG · IN TRADE"
     statusCol  := C_GREEN
 else if isMon and srvMod >= entryMod and not monUsed and not na(dailySma) and close < dailySma
-    statusText := "GİRİŞ HAZIR"
+    statusText := "ENTRY READY"
     statusCol  := C_GOLD
 else if monUsed and isMon
-    statusText := "PTESİ KULLANILDI"
+    statusText := "MON USED"
     statusCol  := C_ORANGE
 
-// --- 7A. SAĞ ÜST: FİYAT PANELİ ---
+// --- 7A. TOP RIGHT: PRICE PANEL ---
 var table priceTbl = table.new(position.top_right, 2, 8, bgcolor = C_BG, border_color = C_BORDER, border_width = 1, frame_color = C_BORDER, frame_width = 1)
 if showPriceHud and barstate.islast
-    table.cell(priceTbl, 0, 0, "FİYAT PANELİ (" + timeframe.period + ")", bgcolor = C_HEAD, text_color = C_TXT, text_halign = text.align_left, text_size = size.small)
+    table.cell(priceTbl, 0, 0, "PRICE PANEL (" + timeframe.period + ")", bgcolor = C_HEAD, text_color = C_TXT, text_halign = text.align_left, text_size = size.small)
     table.cell(priceTbl, 1, 0, statusText, bgcolor = C_HEAD, text_color = statusCol, text_halign = text.align_right, text_size = size.small)
 
     table.cell(priceTbl, 0, 1, "ENTRY", bgcolor = C_BG, text_color = C_MUTED, text_halign = text.align_left, text_size = size.small)
-    table.cell(priceTbl, 1, 1, str.tostring(dispEntry, "0.0") + (isTrackingAny ? "" : " (canlı)"), bgcolor = C_BG, text_color = C_TXT, text_halign = text.align_right, text_size = size.small)
+    table.cell(priceTbl, 1, 1, str.tostring(dispEntry, "0.0") + (isTrackingAny ? "" : " (live)"), bgcolor = C_BG, text_color = C_TXT, text_halign = text.align_right, text_size = size.small)
 
-    string slTitle = "PLAN B SL (-%" + (not na(dispSlPct) ? str.tostring(dispSlPct, "0.00") : "—") + ")"
+    string slTitle = "PLAN B SL (-" + (not na(dispSlPct) ? str.tostring(dispSlPct, "0.00") : "—") + "%)"
     table.cell(priceTbl, 0, 2, slTitle, bgcolor = C_BG, text_color = C_MUTED, text_halign = text.align_left, text_size = size.small)
     table.cell(priceTbl, 1, 2, not na(dispSl) ? str.tostring(dispSl, "0.0") : "—", bgcolor = C_BG, text_color = C_RED, text_halign = text.align_right, text_size = size.small)
 
     string cdStr = f_fmtCountdown(isTrackingAny, srvDow, srvMod, exitMod)
-    table.cell(priceTbl, 0, 3, "ÇIKIŞ / EOD", bgcolor = C_BG, text_color = C_MUTED, text_halign = text.align_left, text_size = size.small)
-    table.cell(priceTbl, 1, 3, "Salı " + f_fmtHhMm(exitHour, exitMin) + " (" + cdStr + ")", bgcolor = C_BG, text_color = C_TXT, text_halign = text.align_right, text_size = size.small)
+    table.cell(priceTbl, 0, 3, "EXIT / EOD", bgcolor = C_BG, text_color = C_MUTED, text_halign = text.align_left, text_size = size.small)
+    table.cell(priceTbl, 1, 3, "Tue " + f_fmtHhMm(exitHour, exitMin) + " (" + cdStr + ")", bgcolor = C_BG, text_color = C_TXT, text_halign = text.align_right, text_size = size.small)
 
-    string pnlStr = isTrackingAny ? ((livePts >= 0 ? "+" : "") + str.tostring(livePts, "0.0") + " (%" + str.tostring(livePct, "0.00") + " · " + str.tostring(liveR, "0.00") + "R)") : "—"
+    string pnlStr = isTrackingAny ? ((livePts >= 0 ? "+" : "") + str.tostring(livePts, "0.0") + " (" + str.tostring(livePct, "0.00") + "% · " + str.tostring(liveR, "0.00") + "R)") : "—"
     color  pnlCol = not isTrackingAny ? C_MUTED : (livePts >= 0 ? C_GREEN : C_RED)
-    table.cell(priceTbl, 0, 4, "ANLIK PnL / R", bgcolor = C_BG, text_color = C_MUTED, text_halign = text.align_left, text_size = size.small)
+    table.cell(priceTbl, 0, 4, "LIVE PnL / R", bgcolor = C_BG, text_color = C_MUTED, text_halign = text.align_left, text_size = size.small)
     table.cell(priceTbl, 1, 4, pnlStr, bgcolor = C_BG, text_color = pnlCol, text_halign = text.align_right, text_size = size.small)
 
     string refStr = not na(dispR1) and not na(dispR2) ? str.tostring(dispR1, "0.0") + " / " + str.tostring(dispR2, "0.0") : "—"
     table.cell(priceTbl, 0, 5, "REF " + str.tostring(refR1, "0.0") + "R / " + str.tostring(refR2, "0.0") + "R", bgcolor = C_BG, text_color = C_MUTED, text_halign = text.align_left, text_size = size.small)
     table.cell(priceTbl, 1, 5, refStr, bgcolor = C_BG, text_color = C_GREEN, text_halign = text.align_right, text_size = size.small)
 
-    table.cell(priceTbl, 0, 6, "PLAN B MT5 LOT (%" + str.tostring(riskPct, "0.0") + ")", bgcolor = C_BG, text_color = C_GOLD, text_halign = text.align_left, text_size = size.small)
+    table.cell(priceTbl, 0, 6, "PLAN B MT5 LOT (" + str.tostring(riskPct, "0.0") + "%)", bgcolor = C_BG, text_color = C_GOLD, text_halign = text.align_left, text_size = size.small)
     table.cell(priceTbl, 1, 6, f_fmtLot(dispLotB) + " Lot ($" + str.tostring(dispRiskUsdB, "0.00") + ")", bgcolor = C_BG, text_color = C_GOLD, text_halign = text.align_right, text_size = size.small)
 
     table.cell(priceTbl, 0, 7, "PLAN A MT5 LOT (1x)", bgcolor = C_BG, text_color = C_BLUE, text_halign = text.align_left, text_size = size.small)
-    table.cell(priceTbl, 1, 7, f_fmtLot(dispLotA) + " Lot (1x Nominal)", bgcolor = C_BG, text_color = C_BLUE, text_halign = text.align_right, text_size = size.small)
+    table.cell(priceTbl, 1, 7, f_fmtLot(dispLotA) + " Lot (1x Notional)", bgcolor = C_BG, text_color = C_BLUE, text_halign = text.align_right, text_size = size.small)
 
-// --- 7B. SAĞ ALT: NUMARALI CHECKLIST PANELİ ---
+// --- 7B. BOTTOM RIGHT: NUMBERED CHECKLIST PANEL ---
 var table chkTbl = table.new(position.bottom_right, 2, 11, bgcolor = C_CLEAR, border_color = C_CLEAR, border_width = 1, frame_color = C_CLEAR, frame_width = 0)
 if showChecklist and barstate.islast
     bool smaOk   = not na(dailySma) and close < dailySma
     float smaDif = not na(dailySma) and dailySma > 0.0 ? ((close - dailySma) / dailySma) * 100.0 : 0.0
     bool winOk   = validTf and isMon and srvMod >= entryMod
-    string biasTxt = not validTf ? "5m/15m AÇ!" : (smaOk ? "LONG BIAS" : "PASİF")
+    string biasTxt = not validTf ? "OPEN 5m/15m!" : (smaOk ? "LONG BIAS" : "IDLE")
     color  biasCol = not validTf ? C_RED : (smaOk ? C_GREEN : C_MUTED)
 
     table.cell(chkTbl, 0, 0, "DAX 40 · TT V1", bgcolor = C_HEAD, text_color = C_TXT, text_halign = text.align_left, text_size = size.small)
     table.cell(chkTbl, 1, 0, biasTxt, bgcolor = C_HEAD, text_color = biasCol, text_halign = text.align_right, text_size = size.small)
 
-    string c1Txt = na(dailySma) ? "YÜKLENİYOR" : (smaOk ? "✓ ALTI (" + str.tostring(smaDif, "0.00") + "%)" : "✗ ÜSTÜ (+" + str.tostring(smaDif, "0.00") + "%)")
+    string c1Txt = na(dailySma) ? "LOADING" : (smaOk ? "✓ BELOW (" + str.tostring(smaDif, "0.00") + "%)" : "✗ ABOVE (+" + str.tostring(smaDif, "0.00") + "%)")
     table.cell(chkTbl, 0, 1, "1. Daily SMA(" + str.tostring(smaLen) + ") [t-1]", bgcolor = C_BG, text_color = C_TXT, text_halign = text.align_left, text_size = size.small)
     table.cell(chkTbl, 1, 1, c1Txt, bgcolor = C_BG, text_color = smaOk ? C_GREEN : C_ORANGE, text_halign = text.align_right, text_size = size.small)
 
-    string c2Txt = dowLabel + " " + f_fmtHhMm(srvHour, srvMin) + " · " + (winOk ? "✓ TRADE WIN" : "BEKLE")
-    table.cell(chkTbl, 0, 2, "2. Server Saati (Athens)", bgcolor = C_BG, text_color = C_TXT, text_halign = text.align_left, text_size = size.small)
+    string c2Txt = dowLabel + " " + f_fmtHhMm(srvHour, srvMin) + " · " + (winOk ? "✓ TRADE WIN" : "WAIT")
+    table.cell(chkTbl, 0, 2, "2. Server Time (Athens)", bgcolor = C_BG, text_color = C_TXT, text_halign = text.align_left, text_size = size.small)
     table.cell(chkTbl, 1, 2, c2Txt, bgcolor = C_BG, text_color = winOk ? C_GREEN : C_MUTED, text_halign = text.align_right, text_size = size.small)
 
-    string c3Txt = monUsed ? "✗ KULLANILDI (1/1)" : "✓ TEMİZ (0/1)"
-    table.cell(chkTbl, 0, 3, "3. Pazartesi Hakkı", bgcolor = C_BG, text_color = C_TXT, text_halign = text.align_left, text_size = size.small)
+    string c3Txt = monUsed ? "✗ USED (1/1)" : "✓ CLEAN (0/1)"
+    table.cell(chkTbl, 0, 3, "3. Monday Quota", bgcolor = C_BG, text_color = C_TXT, text_halign = text.align_left, text_size = size.small)
     table.cell(chkTbl, 1, 3, c3Txt, bgcolor = C_BG, text_color = monUsed ? C_ORANGE : C_GREEN, text_halign = text.align_right, text_size = size.small)
 
     float atrPct = not na(dailyAtr) and close > 0.0 ? (dailyAtr / close) * 100.0 : 0.0
-    string c4Txt = na(dailyAtr) ? "—" : (str.tostring(dailyAtr, "0.0") + " (%" + str.tostring(atrPct, "0.00") + ") · " + str.tostring(atrMult, "0.#") + "x=" + str.tostring(dailyAtr * atrMult, "0.0"))
-    table.cell(chkTbl, 0, 4, "4. Volatilite (ATR" + str.tostring(atrLen) + ")", bgcolor = C_BG, text_color = C_TXT, text_halign = text.align_left, text_size = size.small)
+    string c4Txt = na(dailyAtr) ? "—" : (str.tostring(dailyAtr, "0.0") + " (" + str.tostring(atrPct, "0.00") + "%) · " + str.tostring(atrMult, "0.#") + "x=" + str.tostring(dailyAtr * atrMult, "0.0"))
+    table.cell(chkTbl, 0, 4, "4. Volatility (ATR" + str.tostring(atrLen) + ")", bgcolor = C_BG, text_color = C_TXT, text_halign = text.align_left, text_size = size.small)
     table.cell(chkTbl, 1, 4, c4Txt, bgcolor = C_BG, text_color = C_TXT, text_halign = text.align_right, text_size = size.small)
 
-    string c5Txt = (planAActive ? "IN TRADE" : "HAZIR") + " · 1x Nominal" + (not usePlanBExec ? " ★" : "")
+    string c5Txt = (planAActive ? "IN TRADE" : "READY") + " · 1x Notional" + (not usePlanBExec ? " ★" : "")
     table.cell(chkTbl, 0, 5, "5. Plan A (No SL)", bgcolor = C_BG, text_color = C_TXT, text_halign = text.align_left, text_size = size.small)
     table.cell(chkTbl, 1, 5, c5Txt, bgcolor = C_BG, text_color = planAActive ? C_BLUE : C_MUTED, text_halign = text.align_right, text_size = size.small)
 
-    string slTag = not na(dispSlPct) ? "SL -%" + str.tostring(dispSlPct, "0.00") : "—"
-    string c6Txt = (planBStoppedWeek ? "STOP OLDU" : (planBActive ? "IN TRADE" : "HAZIR")) + " · " + slTag + (usePlanBExec ? " ★" : "")
+    string slTag = not na(dispSlPct) ? "SL -" + str.tostring(dispSlPct, "0.00") + "%" : "—"
+    string c6Txt = (planBStoppedWeek ? "STOPPED" : (planBActive ? "IN TRADE" : "READY")) + " · " + slTag + (usePlanBExec ? " ★" : "")
     color  c6Col = planBStoppedWeek ? C_RED : (planBActive ? C_GOLD : C_MUTED)
     table.cell(chkTbl, 0, 6, "6. Plan B (" + str.tostring(atrMult, "0.0") + "x ATR" + str.tostring(atrLen) + ")", bgcolor = C_BG, text_color = C_TXT, text_halign = text.align_left, text_size = size.small)
     table.cell(chkTbl, 1, 6, c6Txt, bgcolor = C_BG, text_color = c6Col, text_halign = text.align_right, text_size = size.small)
 
-    table.cell(chkTbl, 0, 7, "7. Çıkış Kuralı", bgcolor = C_BG, text_color = C_TXT, text_halign = text.align_left, text_size = size.small)
-    table.cell(chkTbl, 1, 7, "Salı " + f_fmtHhMm(exitHour, exitMin) + " EOD · Holiday Fallback", bgcolor = C_BG, text_color = C_TXT, text_halign = text.align_right, text_size = size.small)
+    table.cell(chkTbl, 0, 7, "7. Exit Rule", bgcolor = C_BG, text_color = C_TXT, text_halign = text.align_left, text_size = size.small)
+    table.cell(chkTbl, 1, 7, "Tue " + f_fmtHhMm(exitHour, exitMin) + " EOD · Holiday Fallback", bgcolor = C_BG, text_color = C_TXT, text_halign = text.align_right, text_size = size.small)
 
-    string c8Txt = acctCurr == "EUR" ? "1.0000 (EUR Hesap)" : (str.tostring(fxRate, "0.0000") + (fxLiveOk ? " (FX canlı)" : " (yedek)"))
-    table.cell(chkTbl, 0, 8, "8. EUR/USD Kuru (FX)", bgcolor = C_BG, text_color = C_TXT, text_halign = text.align_left, text_size = size.small)
+    string c8Txt = acctCurr == "EUR" ? "1.0000 (EUR Acct)" : (str.tostring(fxRate, "0.0000") + (fxLiveOk ? " (FX live)" : " (fallback)"))
+    table.cell(chkTbl, 0, 8, "8. EUR/USD Rate (FX)", bgcolor = C_BG, text_color = C_TXT, text_halign = text.align_left, text_size = size.small)
     table.cell(chkTbl, 1, 8, c8Txt, bgcolor = C_BG, text_color = fxLiveOk or acctCurr == "EUR" ? C_GREEN : C_ORANGE, text_halign = text.align_right, text_size = size.small)
 
     string c9Txt = "B: " + f_fmtLot(dispLotB) + " ($" + str.tostring(dispRiskUsdB, "0.00") + ") | A: " + f_fmtLot(dispLotA)
-    table.cell(chkTbl, 0, 9, "9. MT5 Lot (%" + str.tostring(riskPct, "0.0") + ")", bgcolor = C_BG, text_color = C_GOLD, text_halign = text.align_left, text_size = size.small)
+    table.cell(chkTbl, 0, 9, "9. MT5 Lot (" + str.tostring(riskPct, "0.0") + "%)", bgcolor = C_BG, text_color = C_GOLD, text_halign = text.align_left, text_size = size.small)
     table.cell(chkTbl, 1, 9, c9Txt, bgcolor = C_BG, text_color = C_GOLD, text_halign = text.align_right, text_size = size.small)
 
-    // TradingView sağ alt etkinlik (mor yıldırım) ikonu için şeffaf tampon satırı
+    // Transparent spacer row clearing TradingView's bottom-right activity icon
     table.cell(chkTbl, 0, 10, " ", bgcolor = C_CLEAR, text_color = C_CLEAR, text_size = size.large)
     table.cell(chkTbl, 1, 10, " ", bgcolor = C_CLEAR, text_color = C_CLEAR, text_size = size.large)
