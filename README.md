@@ -1,8 +1,8 @@
 # Quant Strategy Lab — Forensic M1 Audit & Hybrid C++20 / Numba Backtest Engine
 
-A systematic M1 backtesting and forensic research laboratory testing systematic market anomalies and cross-asset strategies across **18,056,838 real 1-minute Bid+Ask bars (2016–2026)** (5 Dukascopy instruments, `N_repo = 70`) under strict zero-look-ahead, DST-aware broker time, conservative Bid/Ask fills, and correlation-aware multiple-testing adjustment — powered by a **drop-in C++20 (`pybind11` + `std::jthread`) / Numba / Python** simulation engine checked to **`atol=1e-12` numerical parity**.
+A systematic M1 backtesting and forensic research laboratory testing systematic market anomalies and cross-asset strategies across **18,056,838 real 1-minute Bid+Ask bars (2016–2026)** (5 Dukascopy instruments, `N_repo = 74`) under strict zero-look-ahead, DST-aware broker time, conservative Bid/Ask fills, and correlation-aware multiple-testing adjustment — powered by a **drop-in C++20 (`pybind11` + `std::jthread`) / Numba / Python** simulation engine checked to **`atol=1e-12` numerical parity**.
 
-> **Scope (`N_repo = 60 → 66 → 70`):** Core audit tests 3 retail anomalies (`DEUIDXEUR`, `XAUUSD`, `USDJPY`; `11.29M` M1 Bid+Ask bars, `N_repo = 60`), expanded with 5 pre-registered public strategies (`6` variants adding `USATECHIDXUSD` & `USA500IDXUSD`, `N_repo = 66`) and `+ 4` Out-of-Asset IBS variants (`SP500_IBS` & `DAX_IBS`, `18.06M` total M1 bars, **`N_repo = 70`**) audited with Holm-Bonferroni, White's Reality Check, Hansen's SPA, and Romano-Wolf StepM.
+> **Scope (`N_repo = 60 → 66 → 70 → 74`):** Core audit tests 3 retail anomalies (`DEUIDXEUR`, `XAUUSD`, `USDJPY`; `11.29M` M1 Bid+Ask bars, `N_repo = 60`), expanded with 5 pre-registered public strategies (`6` variants adding `USATECHIDXUSD` & `USA500IDXUSD`, `N_repo = 66`), `+ 4` Out-of-Asset IBS variants (`SP500_IBS` & `DAX_IBS`, `N_repo = 70`), and `+ 4` Donchian `50/20` L+S trend variants (`18.06M` total M1 bars, **`N_repo = 74`**) audited with Holm-Bonferroni, White's Reality Check, Hansen's SPA, and Romano-Wolf StepM.
 >
 > **Companion Repository:** 11-year real-Ask M1 forensic audits of intraday SMC/ORB strategies (`XAU Core V2` and `NQ ORB Pro V11`, both rejected on blind backward OOS) generated with this engine are published in [`smc-quant-research`](https://github.com/MuhammedMiracTastan/smc-quant-research).
 
@@ -24,7 +24,7 @@ Most published retail backtests fail live trading due to hidden look-ahead bias,
 - **Exact Side-Aware Bid/Ask Execution:** Indicators and signals remain on Bid candles, while order triggering, fills, trailing stops, and MTM valuations use the executable side (Long entry/Buy Stop on **Ask**, Long exit/trailing/MTM on **Bid**; Short entry/Sell Stop on **Bid**, Short exit/trailing/MTM on **Ask**). Crossed quotes are guarded via `Ask_m = Bid + m * max(Ask - Bid, 0)`. Spread is embedded in fill prices and never double-counted.
 - **Conservative Intra-Bar Execution:** Whenever SL and TP are both touched within the same M1 candle, **SL always triggers first**. Pending stop fills are gap-aware with immediate OCO cancellation.
 - **Timezone Hygiene:** Raw M1 Parquet datasets are stored in UTC nanoseconds (`int64`); session clocks convert dynamically via `Europe/Athens` (EET/EEST, DST-aware).
-- **Friction & Multiple-Testing Audit:** One-way slippage, round-trip commission, and overnight swap with **3× Wednesday rollover** apply on top of real Dukascopy Bid/Ask spreads, reported alongside both within-family (`N_family`) and repo-wide (`N_repo = 60` core / `N_repo = 70` expanded) Bonferroni, Holm, BH-FDR, DSR, WRC, Hansen SPA, and Romano-Wolf StepM adjustments.
+- **Friction & Multiple-Testing Audit:** One-way slippage, round-trip commission, and overnight swap with **3× Wednesday rollover** apply on top of real Dukascopy Bid/Ask spreads, reported alongside both within-family (`N_family`) and repo-wide (`N_repo = 60` core / `N_repo = 74` expanded) Bonferroni, Holm, BH-FDR, DSR, WRC, Hansen SPA, and Romano-Wolf StepM adjustments.
 
 ---
 
@@ -189,6 +189,20 @@ Zero-parameter-change generalization of `NQ_IBS` (`entry < 0.10`, `exit > 0.50`,
 - `DAX_IBS_NoSL` (`17:25 Europe/Berlin`: `PF 1.02`, `-0.14%`, `4/11` yrs, `p_raw = 0.9168`) and `DAX_IBS_SL_2xATR14` (`PF 0.95`, `-7.41%`) are refuted — IBS is a US-market anomaly rather than a universal European close effect.
 - Under the real `T = 2,878 × M = 70` panel (`N_eff_PR = 5.11`, `WRC/SPA = 0.0040 / 0.0010`), **`NQ_IBS_NoSL`** (`0.0040 / 0.0010`) and **`DAX_NoSL`** (`0.0214 / 0.0222`) remain the only dual-block Romano-Wolf `< 0.05` winners.
 
+### 6. Crisis-Alpha Audit: Donchian `50/20` L+S — CFD Swap Drag vs. Futures Diversification (`M_panel = 74`)
+
+Zero-parameter-sweep Turtle System 2 test across `XAUUSD`, `USDJPY`, `DEUIDXEUR`, and `USATECHIDXUSD` (`16:00 Europe/Athens`, Bid `shift(2)` channels). Full report: [`reports/trend_crisis_alpha_report.md`](reports/trend_crisis_alpha_report.md).
+
+- **Standalone CFD & `M = 74` Result:** All 4 pre-registered variants fail retail CFD viability (`CTA_4Asset_CFD`: `-15.88%`, `Sharpe -0.19`, `3/11` yrs, `>3877d unrec`) due to heavy overnight swap drag (`+94` to `+205 bps`/trade on Longs & `USDJPY` Shorts), and fail `M = 74` Romano-Wolf (`p_RW = 0.9927–0.9979`). Under `M = 74` (`N_eff_PR = 5.68`, `WRC/SPA = 0.0048 / 0.0011`), **`NQ_IBS_NoSL`** (`0.0048 / 0.0011`) and **`DAX_NoSL`** (`0.0238 / 0.0248`) remain the only dual-block `< 0.05` winners.
+
+| Portfolio (`60d` Lagged RP, `1.0x`) | Net% | Sharpe | Calmar | MaxDD% | Worst Day | `Blk20 P95 DD` | Pos. Yrs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `DAX+NQ_IBS_NoSL_RP_1x` | `+164.93%` | `1.29` | `1.27` | `7.02%` | `-3.43%` | `10.67%` | `11/11` |
+| `3Sleeve_DAX+NQ+CTA_CFD_RP_1x` | `+95.46%` | `1.26` | `1.33` | `4.56%` | `-1.91%` | `7.32%` | `11/11` |
+| **`3Sleeve_DAX+NQ+CTA_Fut0Swap_RP_1x`** | **`+117.24%`** | **`1.46`** | **`1.70`** | **`4.14%`** | **`-1.87%`** | **`6.56%`** | **`11/11`** |
+
+- **Crisis Correlation (`DAX↔CTA` / `NQ_IBS↔CTA`):** Full `−0.15 / −0.09`, **2020 COVID `−0.41 / −0.47`**, **2022 Bear `−0.27 / −0.26`**. *Deployment takeaway: on retail CFD / prop capital, `DAX+NQ_IBS` remains the champion; on zero-swap futures execution, adding the 3rd CTA sleeve materially improves risk-adjusted performance (`Sharpe 1.29 → 1.46`, `MaxDD 7.02% → 4.14%`).*
+
 ---
 
 ## Hybrid Engine Architecture & Benchmark
@@ -222,7 +236,7 @@ The simulation kernel accepts **only flat contiguous NumPy arrays (Bid + Ask OHL
 | `C++20 block_bootstrap_batch (1T)` | `33.72` | `26.12×` | `1.00×` |
 | **`C++20 block_bootstrap_batch (jthread, 16T)`** | **`6.60`** | **`133.44×`** | **`5.11×`** |
 
-- **Numerical Parity & Tests:** **`60 / 60` `pytest` tests passing** (`0` warnings), covering exact side-aware Bid/Ask fills, OCO cancellation, SL-before-TP, SWAR `16`-bar & quiet-bar tail boundaries (`n ∈ {0,1,15,16,17,31,32,33}`), causal `merge_bid_ask_day` (no `ffill`/`bfill`), `Max Underwater Duration`, circular/moving `Block Bootstrap`, `PSR/DSR/BH-FDR/Holm/WRC/Hansen SPA/Romano-Wolf StepM/N_eff/Breakeven Slippage`, zero-look-ahead checks for all 8 strategies, `std::jthread` batch determinism, and **`atol=1e-12` numerical parity between C++20 and Numba across synthetic and real Bid+Ask M1 bars**.
+- **Numerical Parity & Tests:** **`65 / 65` `pytest` tests passing** (`0` warnings), covering exact side-aware Bid/Ask fills, OCO cancellation, SL-before-TP, SWAR `16`-bar & quiet-bar tail boundaries (`n ∈ {0,1,15,16,17,31,32,33}`), causal `merge_bid_ask_day` (no `ffill`/`bfill`), `Max Underwater Duration`, circular/moving `Block Bootstrap`, `PSR/DSR/BH-FDR/Holm/WRC/Hansen SPA/Romano-Wolf StepM/N_eff/Breakeven Slippage`, zero-look-ahead checks for all 9 strategies, `std::jthread` batch determinism, and **`atol=1e-12` numerical parity between C++20 and Numba across synthetic and real Bid+Ask M1 bars**.
 
 ### CI & Native C++20 Sanitizers
 
@@ -275,6 +289,7 @@ python research/final_portfolio_study.py
 python research/public_strategies_study.py
 python research/ibs_cross_asset_study.py
 python research/generate_expansion_charts.py
+python research/trend_crisis_alpha_study.py
 python benchmarks/bench_engines.py
 ```
 
@@ -285,7 +300,7 @@ python benchmarks/bench_engines.py
 cpp/            C++20 SWAR simulation kernel, std::jthread batch engine, pybind11 bindings & native tests
 data/           Strict UTC Parquet loader & resumable Dukascopy Bid+Ask M1 fetcher
 engine/         DST timezone utils, cost model, backend dispatcher & compiled _cpp_simulator
-strategies/     Zero-look-ahead signal generators (TT, Channel BO, DRB OCO, IBS, ATR BO, MOM12, 4H FBR)
+strategies/     Zero-look-ahead signal generators (TT, Channel BO, DRB OCO, IBS, ATR BO, MOM12, 4H FBR, Donchian 50/20 L+S)
 analytics/      Metrics (incl. Max Underwater), Block Bootstrap MC, DSR/BH-FDR & portfolio
 research/       Ask/spread audit, Gold deep dive, M1 validation, DAX tail-risk, portfolio & expansion studies
 benchmarks/     Pure Python vs Numba vs C++20 single-core/batch benchmark & optimization notes
