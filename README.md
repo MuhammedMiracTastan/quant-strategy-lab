@@ -1,8 +1,8 @@
 # Quant Strategy Lab — Forensic M1 Audit & Hybrid C++20 / Numba Backtest Engine
 
-A systematic M1 backtesting and forensic research laboratory testing three popular retail/social-media market anomalies across **11,292,415 real 1-minute Bid+Ask bars (2016–2026)** from Dukascopy under strict zero-look-ahead, DST-aware broker time, conservative Bid/Ask fills, and Bonferroni multiple-testing adjustment — powered by a **drop-in C++20 (`pybind11` + `std::jthread`) / Numba / Python** simulation engine checked to **`atol=1e-12` numerical parity**.
+A systematic M1 backtesting and forensic research laboratory testing systematic market anomalies and cross-asset strategies across **18,056,838 real 1-minute Bid+Ask bars (2016–2026)** (5 Dukascopy instruments, `N_repo = 70`) under strict zero-look-ahead, DST-aware broker time, conservative Bid/Ask fills, and correlation-aware multiple-testing adjustment — powered by a **drop-in C++20 (`pybind11` + `std::jthread`) / Numba / Python** simulation engine checked to **`atol=1e-12` numerical parity**.
 
-> **Scope (`N_repo = 60 → 66`):** Core audit tests 3 retail anomalies (`DEUIDXEUR`, `XAUUSD`, `USDJPY`; `11.29M` M1 Bid+Ask bars, `N_repo = 60`), expanded below with 5 pre-registered public strategies (`6` variants adding `USATECHIDXUSD` & `USA500IDXUSD`; `18.06M` total M1 bars, **`N_repo = 66`**) audited with Holm-Bonferroni, White's Reality Check, Hansen's SPA, and Romano-Wolf StepM.
+> **Scope (`N_repo = 60 → 66 → 70`):** Core audit tests 3 retail anomalies (`DEUIDXEUR`, `XAUUSD`, `USDJPY`; `11.29M` M1 Bid+Ask bars, `N_repo = 60`), expanded with 5 pre-registered public strategies (`6` variants adding `USATECHIDXUSD` & `USA500IDXUSD`, `N_repo = 66`) and `+ 4` Out-of-Asset IBS variants (`SP500_IBS` & `DAX_IBS`, `18.06M` total M1 bars, **`N_repo = 70`**) audited with Holm-Bonferroni, White's Reality Check, Hansen's SPA, and Romano-Wolf StepM.
 >
 > **Companion Repository:** 11-year real-Ask M1 forensic audits of intraday SMC/ORB strategies (`XAU Core V2` and `NQ ORB Pro V11`, both rejected on blind backward OOS) generated with this engine are published in [`smc-quant-research`](https://github.com/MuhammedMiracTastan/smc-quant-research).
 
@@ -24,7 +24,7 @@ Most published retail backtests fail live trading due to hidden look-ahead bias,
 - **Exact Side-Aware Bid/Ask Execution:** Indicators and signals remain on Bid candles, while order triggering, fills, trailing stops, and MTM valuations use the executable side (Long entry/Buy Stop on **Ask**, Long exit/trailing/MTM on **Bid**; Short entry/Sell Stop on **Bid**, Short exit/trailing/MTM on **Ask**). Crossed quotes are guarded via `Ask_m = Bid + m * max(Ask - Bid, 0)`. Spread is embedded in fill prices and never double-counted.
 - **Conservative Intra-Bar Execution:** Whenever SL and TP are both touched within the same M1 candle, **SL always triggers first**. Pending stop fills are gap-aware with immediate OCO cancellation.
 - **Timezone Hygiene:** Raw M1 Parquet datasets are stored in UTC nanoseconds (`int64`); session clocks convert dynamically via `Europe/Athens` (EET/EEST, DST-aware).
-- **Friction & Multiple-Testing Audit:** One-way slippage, round-trip commission, and overnight swap with **3× Wednesday rollover** apply on top of real Dukascopy Bid/Ask spreads, reported alongside both within-family (`N_family`) and repo-wide (`N_repo = 60` core / `N_repo = 66` expanded) Bonferroni, Holm, BH-FDR, DSR, WRC, Hansen SPA, and Romano-Wolf StepM adjustments.
+- **Friction & Multiple-Testing Audit:** One-way slippage, round-trip commission, and overnight swap with **3× Wednesday rollover** apply on top of real Dukascopy Bid/Ask spreads, reported alongside both within-family (`N_family`) and repo-wide (`N_repo = 60` core / `N_repo = 70` expanded) Bonferroni, Holm, BH-FDR, DSR, WRC, Hansen SPA, and Romano-Wolf StepM adjustments.
 
 ---
 
@@ -63,7 +63,7 @@ Full 60-variant pool & empirical `var_sr` / `SR_0` disclosure: [`reports/multipl
 | `USDJPY` (`USDJPY`) | `1` | `4` | **`5`** | `DRB_OCO_6h` + `range_hours ∈ {4,5,7,8}` excl. `6` |
 | **`ALL_REPO`** | **`26`** | **`34`** | **`60`** | Excludes cost-stress runs on fixed signals; `+7` portfolio overlays noted separately |
 
-> **Forensic DAX Finding (Exposure, Drift & Tail Risk):** Turnaround Tuesday is a short-horizon mean-reversion rule (`Mon 09:05 → Tue 22:55` Athens time, max `~37.8h` per trade, `237` trades across `2,819` days) earning `41.53 bps` gross (`37.47 bps` net on real Ask) and remaining positive in both `2020` (`+11.93%`) and `2022` (`+9.03%`). It is the **only variant in the repo that survives within-family Bonferroni (`p_bonf_fam = 0.0181`), BH-FDR (`q_BH_fam = 0.0049`, `q_BH_repo = 0.0228`), and family DSR (`0.9982`)**, with **`17.96 bps/side`** breakeven extra slippage. Its main trade-off is tail risk (`Worst Trade -5.20%`, `Worst MAE -5.75%`, `Worst Day MTM -5.60%`). Diagnostic decomposition shows the 5 worst trades came primarily from **active-session selloffs** rather than closed-market CFD gaps (`2020-02-24`: `-5.20%` = `-0.05%` gap + `-5.12%` session; `2016-07-04` pre-24h CFD had `-0.37%` gap / `-2.67%` session). Across causal `Daily ATR(14)%` terciles *(diagnostic only — no filter added)*, `High Vol (>1.87%)` drove `+63.48%` (`80.36 bps`/trade, PF `2.86`) vs. `Low Vol` (`17.47 bps`, PF `1.42`, worst trade `-5.20%` during the Feb 2020 vol shock) and `Mid Vol` (`14.59 bps`, PF `1.29`). Fixed `3%–5%` stops worsen `MC P95 DD`; only `2× Daily ATR(14)` (`shift(1)`) lowers `Bar MTM DD` (`13.32% → 10.84%`) and raises `Calmar` (`0.60 → 0.64`).
+> **Forensic DAX Finding (Exposure, Drift & Tail Risk):** Turnaround Tuesday is a short-horizon mean-reversion rule (`Mon 09:05 → Tue 22:55` Athens time, max `~37.8h` per trade, `237` trades across `2,819` days) earning `41.53 bps` gross (`37.47 bps` net on real Ask) and remaining positive in both `2020` (`+11.93%`) and `2022` (`+9.03%`). Within the core 3-anomaly suite (`N=60`), it is the **only variant that survives within-family Bonferroni (`p_bonf_fam = 0.0181`), BH-FDR (`q_BH_fam = 0.0049`, `q_BH_repo = 0.0228`), and family DSR (`0.9982`)**, with **`17.96 bps/side`** breakeven extra slippage. Its main trade-off is tail risk (`Worst Trade -5.20%`, `Worst MAE -5.75%`, `Worst Day MTM -5.60%`). Diagnostic decomposition shows the 5 worst trades came primarily from **active-session selloffs** rather than closed-market CFD gaps (`2020-02-24`: `-5.20%` = `-0.05%` gap + `-5.12%` session; `2016-07-04` pre-24h CFD had `-0.37%` gap / `-2.67%` session). Across causal `Daily ATR(14)%` terciles *(diagnostic only — no filter added)*, `High Vol (>1.87%)` drove `+63.48%` (`80.36 bps`/trade, PF `2.86`) vs. `Low Vol` (`17.47 bps`, PF `1.42`, worst trade `-5.20%` during the Feb 2020 vol shock) and `Mid Vol` (`14.59 bps`, PF `1.29`). Fixed `3%–5%` stops worsen `MC P95 DD`; only `2× Daily ATR(14)` (`shift(1)`) lowers `Bar MTM DD` (`13.32% → 10.84%`) and raises `Calmar` (`0.60 → 0.64`).
 >
 > **Forensic Gold Finding (Replication Gap, Separate Plateaus & Bonferroni):** Switching from `H1_close` (PF `1.08`) to `M1_close` with fixed `1.0%` TP removed narrows the gap to the external claim (`0.0x`: PF `1.38`, `10/11` profitable years; `1.0x` real Ask: PF `1.16`, `9/11` yrs). Separate `3×3` plateau grids (`lookback ∈ {125,175,225}` × `sl/trail ∈ {0.40%,0.50%,0.60%}`, real Ask `1.0x`) show `9/9` cells with `PF > 1.05` on **both** `V1` (`PF 1.09–1.23`, `Sharpe 0.40–0.81`) and `V3` (`PF 1.08–1.24`, `Sharpe 0.26–0.70`, `Max UW 1,124d–2,055d`). However, under real Ask spreads and the `N=42` family multiple-testing count, **neither `V1` (`p_raw=0.0478`) nor `V3` (`p_raw=0.0270`) survives Bonferroni correction** (`p_bonf_fam = 1.0000`), and `2016–2021` performance alone is statistically insignificant (`V1 p=0.4257`, `V3 p=0.3337`).
 >
@@ -173,6 +173,22 @@ Using the aligned real Dukascopy daily-return panel (`T = 2,878 × M = 66`, zero
 | `All_CFD_Surv(3)_RP_1x` *(DAX + 2 IBS)* | `+151.57%` | `8.59%` | `1.20` | `2.16` | `1.02` | `8.44%` | `267d` | `13.25%` / `11.24%` | `-3.00%` | `11/11` |
 | `ETF_Overlay_4S_RP_1x` *(DAX+IBS+2 MOM12 ETF)* | `+177.13%` | `9.53%` | `1.17` | `1.88` | `0.95` | `10.06%` | `519d` | `16.06%` / `14.46%` | `-4.11%` | `10/11` |
 
+### 5. Out-of-Asset IBS Validation (`SP500` & `DAX`, `M_panel = 70`)
+
+Zero-parameter-change generalization of `NQ_IBS` (`entry < 0.10`, `exit > 0.50`, optional `2× Daily ATR(14)` `shift(1)` SL) to S&P 500 (`15:55 America/New_York`) and DAX (`17:25 Europe/Berlin`). Full report: [`reports/ibs_cross_asset_report.md`](reports/ibs_cross_asset_report.md).
+
+| Strategy | N | WR% | PF | Net% | Sharpe | Pos. Yrs | `BE_Side` *(bps)* | `q_BH_r70` | `p_RW_5 / 20` |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- |
+| **`NQ_IBS_NoSL`** *(Ref)* | `219` | `67.12%` | **`2.22`** | **`+176.55%`** | **`1.01`** | `10/11` | `23.28` | **`0.0030`** | **`0.0040 / 0.0010`** |
+| `SP500_IBS_NoSL` | `212` | `66.04%` | `1.86` | `+83.26%` | `0.72` | `10/11` | `14.31` | `0.0265` | `0.0818 / 0.0724` |
+| `SP500_IBS_SL_2xATR14` | `219` | `65.30%` | `1.54` | `+61.03%` | `0.60` | `9/11` | `10.89` | `0.0788` | `0.2424 / 0.2472` |
+| `DAX_IBS_NoSL` | `200` | `59.00%` | `1.02` | `-0.14%` | `0.03` | `4/11` | `0.00` | `0.9308` | `0.9359 / 0.9420` |
+| `DAX_IBS_SL_2xATR14` | `203` | `58.62%` | `0.95` | `-7.41%` | `-0.08` | `4/11` | `0.00` | `0.8386` | `0.9712 / 0.9734` |
+
+- `SP500_IBS_NoSL` (`PF 1.86`, `+83.26%`, `10/11` yrs, `BE 14.31 bps/side`, `2.0x`: `PF 1.57`, `q_BH_r70 = 0.0265`, `p_RW = 0.0818 / 0.0724`) confirms US cash-close IBS persistence, but high `NQ↔SP500` correlation (`0.69` Full / `0.88` in `2022`) leaves `DAX+NQ_IBS_NoSL_RP_1x` (`Sharpe 1.29`, `MaxDD 7.02%`, `11/11` yrs) as the portfolio champion over flat (`1.17`) and grouped (`1.18`) 3-sleeve mixes.
+- `DAX_IBS_NoSL` (`17:25 Europe/Berlin`: `PF 1.02`, `-0.14%`, `4/11` yrs, `p_raw = 0.9168`) and `DAX_IBS_SL_2xATR14` (`PF 0.95`, `-7.41%`) are refuted — IBS is a US-market anomaly rather than a universal European close effect.
+- Under the real `T = 2,878 × M = 70` panel (`N_eff_PR = 5.11`, `WRC/SPA = 0.0040 / 0.0010`), **`NQ_IBS_NoSL`** (`0.0040 / 0.0010`) and **`DAX_NoSL`** (`0.0214 / 0.0222`) remain the only dual-block Romano-Wolf `< 0.05` winners.
+
 ---
 
 ## Hybrid Engine Architecture & Benchmark
@@ -206,7 +222,7 @@ The simulation kernel accepts **only flat contiguous NumPy arrays (Bid + Ask OHL
 | `C++20 block_bootstrap_batch (1T)` | `33.72` | `26.12×` | `1.00×` |
 | **`C++20 block_bootstrap_batch (jthread, 16T)`** | **`6.60`** | **`133.44×`** | **`5.11×`** |
 
-- **Numerical Parity & Tests:** **`56 / 56` `pytest` tests passing** (`0` warnings), covering exact side-aware Bid/Ask fills, OCO cancellation, SL-before-TP, SWAR `16`-bar & quiet-bar tail boundaries (`n ∈ {0,1,15,16,17,31,32,33}`), causal `merge_bid_ask_day` (no `ffill`/`bfill`), `Max Underwater Duration`, circular/moving `Block Bootstrap`, `PSR/DSR/BH-FDR/Holm/WRC/Hansen SPA/Romano-Wolf StepM/N_eff/Breakeven Slippage`, zero-look-ahead checks for all 8 strategies, `std::jthread` batch determinism, and **`atol=1e-12` numerical parity between C++20 and Numba across synthetic and real Bid+Ask M1 bars**.
+- **Numerical Parity & Tests:** **`60 / 60` `pytest` tests passing** (`0` warnings), covering exact side-aware Bid/Ask fills, OCO cancellation, SL-before-TP, SWAR `16`-bar & quiet-bar tail boundaries (`n ∈ {0,1,15,16,17,31,32,33}`), causal `merge_bid_ask_day` (no `ffill`/`bfill`), `Max Underwater Duration`, circular/moving `Block Bootstrap`, `PSR/DSR/BH-FDR/Holm/WRC/Hansen SPA/Romano-Wolf StepM/N_eff/Breakeven Slippage`, zero-look-ahead checks for all 8 strategies, `std::jthread` batch determinism, and **`atol=1e-12` numerical parity between C++20 and Numba across synthetic and real Bid+Ask M1 bars**.
 
 ### CI & Native C++20 Sanitizers
 
@@ -253,6 +269,7 @@ python research/gold_deep_dive.py
 python research/gold_m1_validation.py
 python research/final_portfolio_study.py
 python research/public_strategies_study.py
+python research/ibs_cross_asset_study.py
 python benchmarks/bench_engines.py
 ```
 

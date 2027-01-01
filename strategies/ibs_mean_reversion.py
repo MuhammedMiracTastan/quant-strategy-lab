@@ -1,18 +1,18 @@
-"""Internal Bar Strength (IBS) daily mean-reversion strategy (NQ / USATECHIDXUSD).
+"""Internal Bar Strength (IBS) daily mean-reversion strategy (session-parameterized).
 
-Pre-registered rules (timezone: America/New_York, DST-aware)
-------------------------------------------------------------
-- On each NY weekday, evaluate completed Bid M1 bars in ``[00:00, 15:55] NY``
-  using the last bar in ``[check_mod - 5, check_mod]`` (skip half-days/Sundays
-  where no bar falls inside that window).
+Pre-registered rules (default: America/New_York 15:55; DST-aware)
+-----------------------------------------------------------------
+- On each session weekday, evaluate completed Bid M1 bars in
+  ``[00:00, close_time]`` using the last bar in ``[check_mod - 5, check_mod]``
+  (skip half-days/holidays/Sundays where no bar falls inside that window).
 - ``IBS = (Close - DayLow) / (DayHigh - DayLow)`` (strictly Bid bars up to
   ``check_idx``).
 - Entry: if ``IBS < 0.10`` -> Market Long at NEXT M1 bar open (``check_idx + 1``,
   filled on Ask in simulator).
 - Exit: if ``IBS > 0.50`` -> force exit at NEXT M1 bar open (filled on Bid).
 - Optional tail-risk variant: ``sl_atr_mult=2.0`` places SL at
-  ``entry_open - 2.0 * daily_ATR(14)`` using strictly completed prior NY daily
-  Bid bars (``shift(1)``).
+  ``entry_open - 2.0 * daily_ATR(14)`` using strictly completed prior session
+  daily Bid bars (``shift(1)``).
 """
 
 from __future__ import annotations
@@ -25,20 +25,36 @@ from engine.timezone import ServerTimeArrays, utc_ns_to_server_components
 from strategies.base import SignalArrays, empty_signals
 
 
-def compute_causal_daily_atr_ny(
+def _parse_close_time(close_time: str | tuple[int, int]) -> tuple[int, int]:
+    """Parse ``"HH:MM"`` string or ``(hour, minute)`` tuple with range validation."""
+    if isinstance(close_time, str):
+        parts = close_time.strip().split(":")
+        if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+            raise ValueError(f"close_time must be 'HH:MM' or (hour, minute), got {close_time!r}.")
+        hour, minute = int(parts[0]), int(parts[1])
+    elif isinstance(close_time, tuple) and len(close_time) == 2:
+        hour, minute = int(close_time[0]), int(close_time[1])
+    else:
+        raise ValueError(f"close_time must be 'HH:MM' or (hour, minute), got {close_time!r}.")
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"close_time out of range: hour={hour}, minute={minute}.")
+    return hour, minute
+
+
+def compute_causal_daily_atr(
     arrays: dict[str, np.ndarray],
-    ny_time: ServerTimeArrays,
+    session_time: ServerTimeArrays,
     atr_days: int = 14,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Compute strictly shifted completed daily SMA-ATR on NY Bid bars.
+    """Compute strictly shifted completed daily SMA-ATR on session Bid bars.
 
     Returns ``(day_starts, day_ends, day_atr_shifted, weekday_of_day)``.
     """
     high = arrays["high"]
     low = arrays["low"]
     close = arrays["close"]
-    date_id = ny_time.server_date_id
-    weekday = ny_time.weekday
+    date_id = session_time.server_date_id
+    weekday = session_time.weekday
     n = close.shape[0]
     if n == 0:
         empty_i = np.empty(0, dtype=np.int64)
@@ -77,6 +93,10 @@ def compute_causal_daily_atr_ny(
     return d_starts, d_ends, day_atr, weekday[d_starts]
 
 
+# Backward-compatible alias used by existing research scripts.
+compute_causal_daily_atr_ny = compute_causal_daily_atr
+
+
 def generate_signals(
     arrays: dict[str, np.ndarray],
     server_time: ServerTimeArrays | None = None,
@@ -87,8 +107,10 @@ def generate_signals(
     sl_atr_mult: float | None = None,
     atr_days: int = 14,
     tz_name: str = "America/New_York",
+    session_tz: str | None = None,
+    close_time: str | tuple[int, int] | None = None,
 ) -> SignalArrays:
-    """Generate flat NumPy signal arrays for NQ IBS Mean Reversion."""
+    """Generate flat NumPy signal arrays for IBS Mean Reversion."""
     if atr_days < 1:
         raise ValueError(f"atr_days must be >= 1, got {atr_days}.")
     if not (0.0 <= entry_ibs_threshold < exit_ibs_threshold <= 1.0):
@@ -96,6 +118,13 @@ def generate_signals(
             f"Expected 0 <= entry_ibs_threshold < exit_ibs_threshold <= 1, "
             f"got {entry_ibs_threshold}, {exit_ibs_threshold}."
         )
+
+    effective_tz = session_tz if session_tz is not None else tz_name
+    eff_hour, eff_min = (
+        _parse_close_time(close_time) if close_time is not None else (check_hour, check_minute)
+    )
+    if not (0 <= eff_hour <= 23 and 0 <= eff_min <= 59):
+        raise ValueError(f"check_hour/check_minute out of range: {eff_hour}:{eff_min}.")
 
     ts_ns = arrays["timestamps_ns"]
     open_ = arrays["open"]
@@ -107,17 +136,17 @@ def generate_signals(
     if n == 0:
         return signals
 
-    ny_time = (
+    session_time = (
         server_time
-        if (server_time is not None and server_time.tz_name == tz_name)
-        else utc_ns_to_server_components(ts_ns, tz_name=tz_name)
+        if (server_time is not None and server_time.tz_name == effective_tz)
+        else utc_ns_to_server_components(ts_ns, tz_name=effective_tz)
     )
-    d_starts, d_ends, day_atr, d_wd = compute_causal_daily_atr_ny(
-        arrays, ny_time, atr_days=atr_days
+    d_starts, d_ends, day_atr, d_wd = compute_causal_daily_atr(
+        arrays, session_time, atr_days=atr_days
     )
-    mod = ny_time.minute_of_day
-    check_mod = np.int16(check_hour * 60 + check_minute)
-    win_start_mod = np.int16(check_mod - 5)
+    mod = session_time.minute_of_day
+    check_mod = np.int16(eff_hour * 60 + eff_min)
+    win_start_mod = np.int16(max(0, int(check_mod) - 5))
 
     for d in range(d_starts.shape[0]):
         if int(d_wd[d]) >= 5:

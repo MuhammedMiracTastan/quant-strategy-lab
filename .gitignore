@@ -26,3 +26,7 @@ venv/
 build/
 dist/
 *.egg-info/
+
+# Local LLM brief protocol (never committed)
+.llm_brief_rules.md
+reports/latest_brief.md
