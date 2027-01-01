@@ -103,6 +103,74 @@ Pairing `DAX Turnaround Tuesday` with `Gold V3` yields negative-to-near-zero dai
 
 ---
 
+## Public Strategies Expansion (2016–2026, Real Dukascopy Bid/Ask, `1.0x` Costs)
+
+Five additional public strategies (`6` pre-registered variants, zero post-hoc tuning or filter additions) were evaluated on real Dukascopy Bid+Ask M1 data (`USATECHIDXUSD` `3.44M` bars, `USA500IDXUSD` `3.33M` bars, `XAUUSD` `3.87M` bars) using the production C++20 engine. Full audit: [`reports/public_strategies_report.md`](reports/public_strategies_report.md).
+
+### 1. Pre-Registered Verdict Table (`N_repo = 66` = `60` original + `6` expansion)
+
+| Strategy | Instrument | Full-Sample (`1.0x` Real Ask) | `2016–21` / `2022–26*` *(Not Blind OOS)* | `p_raw` / `q_BH_r66` / `DSR_r66` | `BE_Slip` *(bps/side)* | Verdict |
+| --- | --- | --- | --- | --- | --- | --- |
+| **`NQ_IBS_NoSL`** | `USATECHIDXUSD` | `219` tr · WR `67.12%` · PF **`2.22`** · **`+176.55%`** · Sh `1.01` · DD `15.86%` · UW `525d` · **`10/11`** yrs | PF `3.43` / PF `1.71` (`6/6` / `4/5`) | `0.0000` / **`0.0029`** / **`0.8320`** | **`23.28`** | **SURVIVES FAMILY & REPO BONFERRONI** *(`p_bonf_r66 = 0.0029`, `2.0x`: PF `1.95`)* |
+| **`NQ_IBS_SL_2xATR14`** | `USATECHIDXUSD` | `223` tr · WR `66.37%` · PF `1.78` · `+123.21%` · Sh `0.81` · DD `17.00%` · UW `627d` · `9/11` yrs | PF `2.56` / PF `1.42` (`5/6` / `3/5`) | `0.0022` / `0.0226` / `0.6070` | `18.03` | **SURVIVES FAMILY BONFERRONI** *(fails repo `N=66`; higher DD than `NoSL`)* |
+| `XAU_ATR_BO` | `XAUUSD` | `702` tr · WR `15.38%` · PF `1.12` · `+38.57%` · Sh `0.33` · DD `34.24%` · UW `1676d` · `6/11` yrs | PF `1.05` / PF `1.17` (`3/6` / `2/5`) | `0.2923` / `0.3820` / `0.0869` | `2.32` | **NOT SIGNIFICANT / REFUTED** *(`p_raw > 0.05`, `2.0x`: PF `0.99`)* |
+| `NQ_MOM12` *(CFD)* | `USATECHIDXUSD` | `3` tr · WR `100.00%` · PF `inf` · `+194.83%` · Sh `0.56` · DD `34.37%` · UW `935d` · `8/11` yrs | `+122.75%` / `+33.92%` | `0.1484` / `0.2720` / `0.2798` | `2099.95` | **NOT SIGNIFICANT / SWAP-DRAGGED** *(`N=3`; `p_daily=0.0612`)* |
+| `SP500_MOM12` *(CFD)* | `USA500IDXUSD` | `4` tr · WR `50.00%` · PF `2.95` · `+38.97%` · Sh `0.26` · DD `44.09%` · UW `2357d` · `7/11` yrs | `+12.12%` / `+24.28%` | `0.4924` / `0.5328` / `0.0576` | `417.27` | **NOT SIGNIFICANT / SWAP-DRAGGED** *(`N=4`; `2.0x`: PF `0.53`)* |
+| `SP500_4H_FBR` | `USA500IDXUSD` | `1,341` tr · WR `65.85%` · PF **`0.91`** · **`-37.85%`** · Sh `-0.36` · DD `48.41%` · UW `>3392d` | PF `0.93` / PF `0.88` (`2/6` / `2/5`) | `0.2123` / `0.3393` / `0.0002` | `0.00` | **REFUTED** *(`PF <= 1.0`, `0.0x`: `-2.03%`, high-WR trap)* |
+
+_\*`2016–2021 vs 2022–2026` is a **Sub-Period Stability Check (Not Blind OOS)**. Expanded repo pool `N_repo = 66` has empirical `Var_SR_Daily = 0.000379`, `SR_0_Daily = 0.0463` (`Ann ≈ 0.74`)._
+
+### 2. `MOM12` Comparison: CFD (`-8.03%/yr` Swap) vs. ETF (`0` Swap) vs. Buy & Hold (`Active 2017-02 → 2026`)
+
+| Strategy | Mode | Net% | CAGR% | Sharpe | MaxDD% | Max UW | TIM% | Pos. Years |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `NQ_MOM12` | CFD (`1.0x` Swap) | `+194.83%` | `11.33%` | `0.59` | `34.37%` | `935d` | `87.57%` | `8/10` |
+| `NQ_MOM12` | ETF (`0` Swap) | `+354.47%` | `16.21%` | `0.83` | `31.95%` | `791d` | `87.57%` | `8/10` |
+| `NQ_MOM12` | Buy & Hold | `+427.51%` | `17.95%` | `0.85` | `37.79%` | `756d` | `100.00%` | `8/10` |
+| `SP500_MOM12` | CFD (`1.0x` Swap) | `+38.97%` | `3.32%` | `0.28` | `44.09%` | `2357d` | `85.48%` | `7/10` |
+| `SP500_MOM12` | ETF (`0` Swap) | `+139.45%` | `9.05%` | `0.63` | `35.70%` | `746d` | `85.48%` | `7/10` |
+| `SP500_MOM12` | Buy & Hold | `+222.09%` | `12.31%` | `0.74` | `35.70%` | `746d` | `100.00%` | `8/10` |
+
+> **`NQ_IBS_NoSL` Tail & Regime Note (Observational Only — No Filter Added):** The worst trade (`2025-04-03`, `-6.20%`, `MAE -12.04%`) suffered a `-4.59%` closed-market weekend CFD gap; trades #2–#5 (`-5.73%` to `-3.74%`) were predominantly active-session selloffs. Across causal `Daily ATR(14)% [t-1]` terciles, `High Vol (>2.10%)` yielded `74.28 bps/trade` (PF `2.31`, worst `-6.20%`) vs. `Mid Vol` (`35.79 bps`, PF `2.08`) and `Low Vol` (`32.30 bps`, PF `2.09`). C++20 `10k` circular block bootstrap reports `Blk5/Blk20 P95 DD = 21.09% / 18.00%`, `P(Loss) = 0.00%`.
+
+### 3. Correlation-Aware Multiple Testing (`M_panel = 66 = N_repo`: Holm, WRC, Hansen SPA & Romano-Wolf StepM)
+
+Using the aligned real Dukascopy daily-return panel (`T = 2,878 × M = 66`, zero synthetic data, `10,000` joint time-indexed Circular Block Bootstrap draws with Newey-West Bartlett HAC, `seed = 42`):
+
+- **Effective Independent Trials:** Participation Ratio **`N_eff_PR = 4.62`** | Nyholt `52.73` | Gao (99.5%) `47` (out of `66` correlated variants).
+- **Global Reality-Check & Hansen SPA (`M_panel = 66`, Best = `NQ_IBS_NoSL`):**
+  - `block_size = 5`: `T_max = 3.780`, **`p_WRC = 0.0037`**, **`p_SPA = [0.0037 / 0.0037 / 0.0037]`** *(lower / consistent / upper; `0` eliminated)*
+  - `block_size = 20`: `T_max = 4.213`, **`p_WRC = 0.0010`**, **`p_SPA = [0.0010 / 0.0010 / 0.0010]`** *(lower / consistent / upper; `0` eliminated)*
+
+| Strategy | `p_raw` | `p_bonf_r66` | `p_holm_r66` | `q_BH_r66` | **`p_RW_blk5`** | **`p_RW_blk20`** | `DSR_r66` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`NQ_IBS_NoSL`** | `0.0000` | `0.0029` | `0.0029` | `0.0029` | **`0.0037`** | **`0.0010`** | `0.8251` |
+| **`DAX_NoSL`** | `0.0014` | `0.0919` | `0.0877` | `0.0200` | **`0.0201`** | **`0.0206`** | `0.7738` |
+| **`NQ_IBS_SL_2xATR14`** | `0.0022` | `0.1468` | `0.1357` | `0.0229` | **`0.0482`** | **`0.0225`** | `0.5966` |
+| `DAX_SL_2xATR14` | `0.0054` | `0.3546` | `0.3008` | `0.0317` | `0.0582` | `0.0469` | `0.6429` |
+| `Gold_V3_M1_VolFilter` | `0.0270` | `1.0000` | `1.0000` | `0.0811` | `0.2226` | `0.2311` | `0.4294` |
+| `Gold_V1_M1_NoTP` | `0.0478` | `1.0000` | `1.0000` | `0.1168` | `0.2833` | `0.3415` | `0.3508` |
+| `USDJPY_DRB_OCO_6h` | `0.0626` | `1.0000` | `1.0000` | `0.1425` | `0.2651` | `0.2141` | `0.2646` |
+| `NQ_MOM12` *(CFD)* | `0.1484` | `1.0000` | `1.0000` | `0.2720` | `0.2427` | `0.2046` | `0.2713` |
+| `XAU_ATR_BO` | `0.2923` | `1.0000` | `1.0000` | `0.3820` | `0.6694` | `0.6448` | `0.0828` |
+| `SP500_MOM12` *(CFD)* | `0.4924` | `1.0000` | `1.0000` | `0.5328` | `0.6783` | `0.6642` | `0.0547` |
+| `Gold_Baseline_H1` | `0.3333` | `1.0000` | `1.0000` | `0.3986` | `0.6783` | `0.6642` | `0.0628` |
+| `SP500_4H_FBR` | `0.2123` | `1.0000` | `1.0000` | `0.3392` | `0.9409` | `0.9541` | `0.0001` |
+
+> **Econometric Takeaway:** Traditional independence-assuming `Bonferroni (0.0919)` and `Holm (0.0877)` over-penalize **`DAX_NoSL`** and **`NQ_IBS_SL_2xATR14`** because of the `42` heavily correlated Gold variants. Once Romano-Wolf StepM accounts for cross-strategy correlation and serial dependence across the real `66`-strategy panel, **`NQ_IBS_NoSL` (`0.0037 / 0.0010`)**, **`DAX_NoSL` (`0.0201 / 0.0206`)**, and **`NQ_IBS_SL_2xATR14` (`0.0482 / 0.0225`)** all clear `< 0.05`, while every Gold, USD/JPY, `MOM12`, and `4H FBR` candidate remains firmly non-significant (`0.20–0.95`).
+
+### 4. Expanded Risk-Parity Portfolio (`DAX_NoSL + NQ_IBS_NoSL`, Daily Corr **`+0.12`**)
+
+| Portfolio (`2016–2026`, `60d` Lagged Inv-Vol RP) | Net% | CAGR% | Sharpe | Sortino | Calmar | MaxDD% | Max UW | `Blk5 / Blk20 P95 DD` | Worst Day | Pos. Years |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `DAX_NoSL_Only` *(standalone)* | `+123.40%` | `7.44%` | `0.91` | `1.52` | `0.72` | `10.27%` | `351d` | `20.26%` / `19.22%` | `-4.70%` | `10/11` |
+| **`DAX+NQ_IBS_NoSL_RP_1x`** | **`+160.28%`** | **`8.92%`** | **`1.29`** | **`2.29`** | **`1.27`** | **`7.00%`** | **`217d`** | **`12.93%` / `10.90%`** | **`-3.43%`** | **`11/11`** |
+| `DAX+NQ_IBS_2xATR_RP_1x` | `+128.06%` | `7.64%` | `1.13` | `1.98` | `0.94` | `8.15%` | `342d` | `13.91%` / `12.19%` | `-3.42%` | `11/11` |
+| `All_CFD_Surv(3)_RP_1x` *(DAX + 2 IBS)* | `+151.57%` | `8.59%` | `1.20` | `2.16` | `1.02` | `8.44%` | `267d` | `13.25%` / `11.24%` | `-3.00%` | `11/11` |
+| `ETF_Overlay_4S_RP_1x` *(DAX+IBS+2 MOM12 ETF)* | `+177.13%` | `9.53%` | `1.17` | `1.88` | `0.95` | `10.06%` | `519d` | `16.06%` / `14.46%` | `-4.11%` | `10/11` |
+
+---
+
 ## Hybrid Engine Architecture & Benchmark
 
 The simulation kernel accepts **only flat contiguous NumPy arrays (Bid + Ask OHLC) and cost scalars**, allowing `engine.simulator.run_simulation(..., backend="auto" | "cpp" | "numba" | "python")` to swap transparently between Python, Numba JIT, and a **zero-copy C++20 `pybind11` extension** (`engine._cpp_simulator`, GIL released, `MSVC 1950 /std:c++20 /O2 /fp:precise /W4`, no `/fp:fast` or `-ffast-math`). Hot-path optimizations (SWAR 16-bar flat scan, lazy day-end equity, padded MTM bounds, zero-copy `py::capsule` transfer) are documented in [`benchmarks/cpp_optimization_notes.md`](benchmarks/cpp_optimization_notes.md).
@@ -134,7 +202,7 @@ The simulation kernel accepts **only flat contiguous NumPy arrays (Bid + Ask OHL
 | `C++20 block_bootstrap_batch (1T)` | `33.72` | `26.12×` | `1.00×` |
 | **`C++20 block_bootstrap_batch (jthread, 16T)`** | **`6.60`** | **`133.44×`** | **`5.11×`** |
 
-- **Numerical Parity & Tests:** **`45 / 45` `pytest` tests passing** (`0` warnings), covering exact side-aware Bid/Ask fills, OCO cancellation, SL-before-TP, SWAR `16`-bar & quiet-bar tail boundaries (`n ∈ {0,1,15,16,17,31,32,33}`), causal `merge_bid_ask_day` (no `ffill`/`bfill`), `Max Underwater Duration`, circular/moving `Block Bootstrap`, `PSR/DSR/BH-FDR/Breakeven Slippage`, zero-look-ahead checks, `std::jthread` batch determinism, and **`atol=1e-12` numerical parity between C++20 and Numba across all 11.29M real Bid+Ask M1 bars**.
+- **Numerical Parity & Tests:** **`56 / 56` `pytest` tests passing** (`0` warnings), covering exact side-aware Bid/Ask fills, OCO cancellation, SL-before-TP, SWAR `16`-bar & quiet-bar tail boundaries (`n ∈ {0,1,15,16,17,31,32,33}`), causal `merge_bid_ask_day` (no `ffill`/`bfill`), `Max Underwater Duration`, circular/moving `Block Bootstrap`, `PSR/DSR/BH-FDR/Holm/WRC/Hansen SPA/Romano-Wolf StepM/N_eff/Breakeven Slippage`, zero-look-ahead checks for all 8 strategies, `std::jthread` batch determinism, and **`atol=1e-12` numerical parity between C++20 and Numba across synthetic and real Bid+Ask M1 bars**.
 
 ### CI & Native C++20 Sanitizers
 
@@ -168,18 +236,19 @@ $env:DISTUTILS_USE_SDK = "1"; $env:MSSdk = "1"
 python setup.py build_ext --inplace
 
 # 3. Download 2016–2026 M1 UTC Parquet data with real Bid + Ask candles (resumable per month)
-python data/fetch_dukascopy.py --symbols XAUUSD USDJPY DEUIDXEUR --start 2016-01 --end 2026-11 --include-ask
+python data/fetch_dukascopy.py --symbols XAUUSD USDJPY DEUIDXEUR USATECHIDXUSD USA500IDXUSD --start 2016-01 --end 2026-11 --include-ask
 
 # 4. Run full test suite (includes C++20 vs Numba 11.29M-bar atol=1e-12 parity)
 python -m pytest -v
 
-# 5. Reproduce Ask/spread audit, 60-variant MT audit, research reports, portfolio study & benchmark
+# 5. Reproduce Ask/spread audit, 60-variant MT audit, research reports, portfolio study, expansion study & benchmark
 python research/ask_spread_audit.py
 python research/multiple_testing_audit.py
 python run_research.py --strategies all
 python research/gold_deep_dive.py
 python research/gold_m1_validation.py
 python research/final_portfolio_study.py
+python research/public_strategies_study.py
 python benchmarks/bench_engines.py
 ```
 
@@ -190,9 +259,9 @@ python benchmarks/bench_engines.py
 cpp/            C++20 SWAR simulation kernel, std::jthread batch engine, pybind11 bindings & native tests
 data/           Strict UTC Parquet loader & resumable Dukascopy Bid+Ask M1 fetcher
 engine/         DST timezone utils, cost model, backend dispatcher & compiled _cpp_simulator
-strategies/     Zero-look-ahead signal generators (Turnaround Tuesday, Channel Breakout, DRB OCO)
+strategies/     Zero-look-ahead signal generators (TT, Channel BO, DRB OCO, IBS, ATR BO, MOM12, 4H FBR)
 analytics/      Metrics (incl. Max Underwater), Block Bootstrap MC, DSR/BH-FDR & portfolio
-research/       Ask/spread audit, Gold deep dive, M1 validation, DAX tail-risk & final portfolio studies
+research/       Ask/spread audit, Gold deep dive, M1 validation, DAX tail-risk, portfolio & expansion studies
 benchmarks/     Pure Python vs Numba vs C++20 single-core/batch benchmark & optimization notes
 tests/          Synthetic unit tests, Bid/Ask TDD, batch determinism, look-ahead & 11.29M-bar parity tests
 reports/        Generated Markdown reports & PNG charts
