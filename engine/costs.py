@@ -86,6 +86,19 @@ SYMBOL_ALIASES: dict[str, str] = {
     "GOLD": "XAUUSD",
     "XAUUSD": "XAUUSD",
     "USDJPY": "USDJPY",
+    "NQ": "USATECHIDXUSD",
+    "NDX": "USATECHIDXUSD",
+    "NAS100": "USATECHIDXUSD",
+    "USTEC": "USATECHIDXUSD",
+    "US100": "USATECHIDXUSD",
+    "USATECH": "USATECHIDXUSD",
+    "USATECHIDXUSD": "USATECHIDXUSD",
+    "SPX": "USA500IDXUSD",
+    "SP500": "USA500IDXUSD",
+    "SPX500": "USA500IDXUSD",
+    "US500": "USA500IDXUSD",
+    "USA500": "USA500IDXUSD",
+    "USA500IDXUSD": "USA500IDXUSD",
 }
 
 DEFAULT_COST_SPECS: dict[str, InstrumentCostSpec] = {
@@ -122,12 +135,34 @@ DEFAULT_COST_SPECS: dict[str, InstrumentCostSpec] = {
         swap_short_daily=-0.00015,
         swap_3x_weekday=2,
     ),
+    # Nasdaq 100 CFD: 1.5 index pt spread, 0.5 index pt one-way slippage, no commission
+    "USATECHIDXUSD": InstrumentCostSpec(
+        symbol="USATECHIDXUSD",
+        point_size=0.1,
+        spread_pts=15.0,
+        slippage_pts=5.0,
+        commission=0.0,
+        swap_long_daily=-0.00022,
+        swap_short_daily=-0.00005,
+        swap_3x_weekday=2,
+    ),
+    # S&P 500 CFD: 0.5 index pt spread, 0.2 index pt one-way slippage, no commission
+    "USA500IDXUSD": InstrumentCostSpec(
+        symbol="USA500IDXUSD",
+        point_size=0.1,
+        spread_pts=5.0,
+        slippage_pts=2.0,
+        commission=0.0,
+        swap_long_daily=-0.00022,
+        swap_short_daily=-0.00005,
+        swap_3x_weekday=2,
+    ),
 }
 
 
 def canonical_symbol(symbol: str) -> str:
     """Resolve user symbol alias to canonical Dukascopy symbol."""
-    key = symbol.strip().upper().replace("/", "").replace("_", "")
+    key = symbol.strip().upper().replace("/", "").replace("_", "").replace(".", "").replace("-", "")
     return SYMBOL_ALIASES.get(key, key)
 
 
