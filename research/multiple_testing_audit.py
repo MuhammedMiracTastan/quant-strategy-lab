@@ -157,7 +157,10 @@ def _record_variant(
     family: str,
     category: str,
     sim: SimulationResult | Any,
+    daily_returns_map: dict[str, pd.Series] | None = None,
 ) -> None:
+    if daily_returns_map is not None:
+        daily_returns_map[variant] = sim.daily_returns
     m = compute_metrics(sim.trades, sim.daily_returns, bar_max_drawdown=sim.bar_max_drawdown)
     drets = sim.daily_returns.to_numpy(dtype=np.float64)
     sr_daily, skew, kurt_p, t_days = compute_return_moments(drets)
@@ -187,13 +190,15 @@ def run_full_60_variant_audit(
     gold_st: ServerTimeArrays,
     jpy_arr: dict[str, np.ndarray],
     jpy_st: ServerTimeArrays,
-) -> dict[str, pd.DataFrame]:
+    return_daily_returns: bool = False,
+) -> dict[str, Any]:
     """Run all 60 unique strategy variants + PSR/DSR/BH-FDR + Breakeven Slippage."""
     cost_dax = get_cost_spec("DEUIDXEUR")
     cost_gold = get_cost_spec("XAUUSD")
     cost_jpy = get_cost_spec("USDJPY")
 
     pool_rows: list[dict[str, Any]] = []
+    daily_returns_map: dict[str, pd.Series] | None = {} if return_daily_returns else None
     headline_inputs: dict[str, tuple[dict[str, np.ndarray], ServerTimeArrays, SignalArrays, InstrumentCostSpec]] = {}
 
     # ------------------------------------------------------------------
@@ -212,14 +217,14 @@ def run_full_60_variant_audit(
     }
     for name, sig in dax_struct.items():
         sim = run_simulation(dax_arr, dax_st, sig, cost_dax, 1.0)
-        _record_variant(pool_rows, name, "DAX", "structural", sim)
+        _record_variant(pool_rows, name, "DAX", "structural", sim, daily_returns_map)
         if name in HEADLINE_NAMES:
             headline_inputs[name] = (dax_arr, dax_st, sig, cost_dax)
 
     for sma_d in (20, 25, 30, 35, 45, 50, 55, 60):
         sig = turnaround_tuesday_signals(dax_arr, dax_st, sma_days=sma_d)
         sim = run_simulation(dax_arr, dax_st, sig, cost_dax, 1.0)
-        _record_variant(pool_rows, f"DAX_Grid_SMA{sma_d}", "DAX", "param_grid", sim)
+        _record_variant(pool_rows, f"DAX_Grid_SMA{sma_d}", "DAX", "param_grid", sim, daily_returns_map)
 
     # ------------------------------------------------------------------
     # 2. GOLD Family (20 structural + 22 non-center grid = 42)
@@ -236,7 +241,7 @@ def run_full_60_variant_audit(
         ("Gold_Baseline_H1_Short", sig_g_base_s),
     ):
         sim = run_simulation(gold_arr, gold_st, sig, cost_gold, 1.0)
-        _record_variant(pool_rows, name, "GOLD", "structural", sim)
+        _record_variant(pool_rows, name, "GOLD", "structural", sim, daily_returns_map)
         if name in HEADLINE_NAMES:
             headline_inputs[name] = (gold_arr, gold_st, sig, cost_gold)
 
@@ -266,7 +271,7 @@ def run_full_60_variant_audit(
         sim = run_experiment_simulation(
             gold_arr, gold_st, sig, cost_gold, cost_multiplier=1.0, be_lock_only=be_only, stagnant_timeout_hours=0.0
         )
-        _record_variant(pool_rows, name, "GOLD", "structural", sim)
+        _record_variant(pool_rows, name, "GOLD", "structural", sim, daily_returns_map)
         if name == "Gold_V1_M1_NoTP":
             headline_inputs[name] = (gold_arr, gold_st, sig_v1, cost_gold)
 
@@ -282,7 +287,7 @@ def run_full_60_variant_audit(
         sim = run_experiment_simulation(
             gold_arr, gold_st, sig, cost_gold, cost_multiplier=1.0, be_lock_only=False, stagnant_timeout_hours=t_hours
         )
-        _record_variant(pool_rows, name, "GOLD", "structural", sim)
+        _record_variant(pool_rows, name, "GOLD", "structural", sim, daily_returns_map)
 
     # 2d. gold_m1_validation Sec.1 candidates beyond V1 (4)
     sig_v2 = clone_signals_with_exits(
@@ -305,7 +310,7 @@ def run_full_60_variant_audit(
         ("Gold_V4_M1_VolFilter_Long", sig_v4),
     ):
         sim = run_simulation(gold_arr, gold_st, sig, cost_gold, 1.0)
-        _record_variant(pool_rows, name, "GOLD", "structural", sim)
+        _record_variant(pool_rows, name, "GOLD", "structural", sim, daily_returns_map)
         if name == "Gold_V3_M1_VolFilter":
             headline_inputs[name] = (gold_arr, gold_st, sig_v3, cost_gold)
 
@@ -313,7 +318,7 @@ def run_full_60_variant_audit(
     for lb in (100, 125, 150, 200, 225, 250):
         sig = channel_breakout_signals(gold_arr, gold_st, lookback_hours=lb)
         sim = run_simulation(gold_arr, gold_st, sig, cost_gold, 1.0)
-        _record_variant(pool_rows, f"Gold_H1_Grid_LB{lb}", "GOLD", "param_grid", sim)
+        _record_variant(pool_rows, f"Gold_H1_Grid_LB{lb}", "GOLD", "param_grid", sim, daily_returns_map)
 
     # 2f. V1 and V3 3x3 non-center plateau grids (8 + 8 = 16)
     h1_cache = {
@@ -335,6 +340,7 @@ def run_full_60_variant_audit(
                 "GOLD",
                 "param_grid",
                 run_simulation(gold_arr, gold_st, sg_v1, cost_gold, 1.0),
+                daily_returns_map,
             )
             sg_v3 = build_m1_volfilter_signals(
                 gold_arr, h1_cache[lb], sl_pct=p, trail_act_pct=p, trail_off_pct=p
@@ -345,6 +351,7 @@ def run_full_60_variant_audit(
                 "GOLD",
                 "param_grid",
                 run_simulation(gold_arr, gold_st, sg_v3, cost_gold, 1.0),
+                daily_returns_map,
             )
 
     # ------------------------------------------------------------------
@@ -352,13 +359,13 @@ def run_full_60_variant_audit(
     # ------------------------------------------------------------------
     sig_jpy_6 = daily_range_breakout_signals(jpy_arr, jpy_st, range_hours=6)
     sim_jpy_6 = run_simulation(jpy_arr, jpy_st, sig_jpy_6, cost_jpy, 1.0)
-    _record_variant(pool_rows, "USDJPY_DRB_OCO_6h", "USDJPY", "structural", sim_jpy_6)
+    _record_variant(pool_rows, "USDJPY_DRB_OCO_6h", "USDJPY", "structural", sim_jpy_6, daily_returns_map)
     headline_inputs["USDJPY_DRB_OCO_6h"] = (jpy_arr, jpy_st, sig_jpy_6, cost_jpy)
 
     for rh in (4, 5, 7, 8):
         sig = daily_range_breakout_signals(jpy_arr, jpy_st, range_hours=rh)
         sim = run_simulation(jpy_arr, jpy_st, sig, cost_jpy, 1.0)
-        _record_variant(pool_rows, f"USDJPY_Grid_RH{rh}", "USDJPY", "param_grid", sim)
+        _record_variant(pool_rows, f"USDJPY_Grid_RH{rh}", "USDJPY", "param_grid", sim, daily_returns_map)
 
     pool_df = pd.DataFrame(pool_rows)
     assert len(pool_df) == N_REPO_TOTAL, f"Expected {N_REPO_TOTAL} variants, got {len(pool_df)}"
@@ -470,11 +477,14 @@ def run_full_60_variant_audit(
         )
     headline_df = pd.DataFrame(headline_rows)
 
-    return {
+    out: dict[str, Any] = {
         "headline_df": headline_df,
         "pool_df": pool_df,
         "variance_summary_df": variance_summary_df,
     }
+    if return_daily_returns:
+        out["daily_returns"] = daily_returns_map
+    return out
 
 
 def _fmt_df(df: pd.DataFrame, int_cols: set[str] | None = None, dec4_cols: set[str] | None = None) -> str:
