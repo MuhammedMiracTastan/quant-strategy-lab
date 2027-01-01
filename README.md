@@ -226,7 +226,7 @@ The simulation kernel accepts **only flat contiguous NumPy arrays (Bid + Ask OHL
 
 ### CI & Native C++20 Sanitizers
 
-- GitHub Actions workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) is verified green on `main` (`4babb45`) — both `build-and-test` (`ubuntu-latest`, `windows-latest`) and `cpp-sanitizers` passed on GitHub Actions:
+- GitHub Actions workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) is verified green on `main` (`40536f3`) — both `build-and-test` (`ubuntu-latest`, `windows-latest`) and `cpp-sanitizers` passed on GitHub Actions:
   1. `build-and-test`: `ubuntu-latest` + `windows-latest` matrix (Python `3.12`), builds `_cpp_simulator`, verifies `HAS_CPP_BACKEND == True`, and runs `pytest -v` (real Parquet tests skip cleanly via `pytest.mark.skipif` when `data/parquet/` is absent).
   2. `cpp-sanitizers`: `ubuntu-latest` compiles standalone [`cpp/tests/test_core_sanitizers.cpp`](cpp/tests/test_core_sanitizers.cpp) with `-Werror` under **ASan + UBSan** and **TSan** (verifying zero leaks, UB, or `std::jthread` data races).
 - **Local Verification:** `cpp/tests/test_core_sanitizers.cpp` was compiled and passed locally under `MSVC 1950 /std:c++20 /O2 /fp:precise /W4 /WX` (`0` warnings).
@@ -234,6 +234,10 @@ The simulation kernel accepts **only flat contiguous NumPy arrays (Bid + Ask OHL
 ---
 
 ## Visual Highlights
+
+| Champion Risk-Parity Portfolio (`DAX + NQ_IBS`) | Correlation-Aware Multiple Testing (`M = 70`) & Out-of-Asset IBS |
+| --- | --- |
+| ![DAX + NQ IBS Portfolio Equity & DD](reports/dax_nq_ibs_portfolio_equity_dd.png) | ![Multiple Testing Step-Down M70 & Out-of-Asset IBS](reports/multiple_testing_stepdown_m70.png) |
 
 | Final 2-Sleeve Portfolio vs. Baseline & Single Sleeves | Gold V3 Execution & Slippage Frontier |
 | --- | --- |
@@ -270,6 +274,7 @@ python research/gold_m1_validation.py
 python research/final_portfolio_study.py
 python research/public_strategies_study.py
 python research/ibs_cross_asset_study.py
+python research/generate_expansion_charts.py
 python benchmarks/bench_engines.py
 ```
 
