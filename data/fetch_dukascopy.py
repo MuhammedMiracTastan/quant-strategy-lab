@@ -48,6 +48,8 @@ JETTA_SYMBOL_MAP: dict[str, str] = {
     "XAUUSD": "XAU-USD",
     "USDJPY": "USD-JPY",
     "DEUIDXEUR": "DEU.IDX-EUR",
+    "USATECHIDXUSD": "USATECH.IDX-USD",
+    "USA500IDXUSD": "USA500.IDX-USD",
 }
 
 DEFAULT_HEADERS: dict[str, str] = {
