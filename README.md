@@ -2,6 +2,10 @@
 
 A systematic M1 backtesting and forensic research laboratory testing three popular retail/social-media market anomalies across **11,292,415 real 1-minute Bid+Ask bars (2016–2026)** from Dukascopy under strict zero-look-ahead, DST-aware broker time, conservative Bid/Ask fills, and Bonferroni multiple-testing adjustment — powered by a **drop-in C++20 (`pybind11` + `std::jthread`) / Numba / Python** simulation engine checked to **`atol=1e-12` numerical parity**.
 
+> **Scope (`N_repo = 60 → 66`):** Core audit tests 3 retail anomalies (`DEUIDXEUR`, `XAUUSD`, `USDJPY`; `11.29M` M1 Bid+Ask bars, `N_repo = 60`), expanded below with 5 pre-registered public strategies (`6` variants adding `USATECHIDXUSD` & `USA500IDXUSD`; `18.06M` total M1 bars, **`N_repo = 66`**) audited with Holm-Bonferroni, White's Reality Check, Hansen's SPA, and Romano-Wolf StepM.
+>
+> **Companion Repository:** 11-year real-Ask M1 forensic audits of intraday SMC/ORB strategies (`XAU Core V2` and `NQ ORB Pro V11`, both rejected on blind backward OOS) generated with this engine are published in [`smc-quant-research`](https://github.com/MuhammedMiracTastan/smc-quant-research).
+
 ```mermaid
 flowchart LR
     A["Dukascopy Bi5 (Bid + Ask M1)"] --> B["Causal UTC Parquet (Zero bfill)"]
@@ -20,7 +24,7 @@ Most published retail backtests fail live trading due to hidden look-ahead bias,
 - **Exact Side-Aware Bid/Ask Execution:** Indicators and signals remain on Bid candles, while order triggering, fills, trailing stops, and MTM valuations use the executable side (Long entry/Buy Stop on **Ask**, Long exit/trailing/MTM on **Bid**; Short entry/Sell Stop on **Bid**, Short exit/trailing/MTM on **Ask**). Crossed quotes are guarded via `Ask_m = Bid + m * max(Ask - Bid, 0)`. Spread is embedded in fill prices and never double-counted.
 - **Conservative Intra-Bar Execution:** Whenever SL and TP are both touched within the same M1 candle, **SL always triggers first**. Pending stop fills are gap-aware with immediate OCO cancellation.
 - **Timezone Hygiene:** Raw M1 Parquet datasets are stored in UTC nanoseconds (`int64`); session clocks convert dynamically via `Europe/Athens` (EET/EEST, DST-aware).
-- **Friction & Multiple-Testing Audit:** One-way slippage, round-trip commission, and overnight swap with **3× Wednesday rollover** apply on top of real Dukascopy Bid/Ask spreads, reported alongside both within-family (`N_family`) and repo-wide (`N_repo=60`) Bonferroni-adjusted p-values.
+- **Friction & Multiple-Testing Audit:** One-way slippage, round-trip commission, and overnight swap with **3× Wednesday rollover** apply on top of real Dukascopy Bid/Ask spreads, reported alongside both within-family (`N_family`) and repo-wide (`N_repo = 60` core / `N_repo = 66` expanded) Bonferroni, Holm, BH-FDR, DSR, WRC, Hansen SPA, and Romano-Wolf StepM adjustments.
 
 ---
 
@@ -206,7 +210,7 @@ The simulation kernel accepts **only flat contiguous NumPy arrays (Bid + Ask OHL
 
 ### CI & Native C++20 Sanitizers
 
-- GitHub Actions workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) is configured (not yet executed on GitHub) with two jobs:
+- GitHub Actions workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) is verified green on `main` (`4babb45`) — both `build-and-test` (`ubuntu-latest`, `windows-latest`) and `cpp-sanitizers` passed on GitHub Actions:
   1. `build-and-test`: `ubuntu-latest` + `windows-latest` matrix (Python `3.12`), builds `_cpp_simulator`, verifies `HAS_CPP_BACKEND == True`, and runs `pytest -v` (real Parquet tests skip cleanly via `pytest.mark.skipif` when `data/parquet/` is absent).
   2. `cpp-sanitizers`: `ubuntu-latest` compiles standalone [`cpp/tests/test_core_sanitizers.cpp`](cpp/tests/test_core_sanitizers.cpp) with `-Werror` under **ASan + UBSan** and **TSan** (verifying zero leaks, UB, or `std::jthread` data races).
 - **Local Verification:** `cpp/tests/test_core_sanitizers.cpp` was compiled and passed locally under `MSVC 1950 /std:c++20 /O2 /fp:precise /W4 /WX` (`0` warnings).
